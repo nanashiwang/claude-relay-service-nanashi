@@ -4,7 +4,7 @@ const redis = require('../models/redis')
 const logger = require('../utils/logger')
 const config = require('../../config/config')
 const LRUCache = require('../utils/lruCache')
-const { getPrimaryPrefixedRedisKeys } = require('../utils/redisKeyFilter')
+const upstreamErrorHelper = require('../utils/upstreamErrorHelper')
 
 class GeminiApiAccountService {
   constructor() {
@@ -45,7 +45,8 @@ class GeminiApiAccountService {
       accountType = 'shared', // 'dedicated' or 'shared'
       schedulable = true, // 是否可被调度
       supportedModels = [], // 支持的模型列表
-      rateLimitDuration = 60 // 限流时间（分钟）
+      rateLimitDuration = 60, // 限流时间（分钟）
+      disableAutoProtection = false
     } = options
 
     // 验证必填字段
@@ -80,13 +81,17 @@ class GeminiApiAccountService {
       // 限流相关
       rateLimitedAt: '',
       rateLimitStatus: '',
-      rateLimitDuration: rateLimitDuration.toString()
+      rateLimitDuration: rateLimitDuration.toString(),
+
+      // 自动防护开关
+      disableAutoProtection:
+        disableAutoProtection === true || disableAutoProtection === 'true' ? 'true' : 'false'
     }
 
     // 保存到 Redis
     await this._saveAccount(accountId, accountData)
 
-    logger.success(`🚀 Created Gemini-API account: ${name} (${accountId})`)
+    logger.success(`Created Gemini-API account: ${name} (${accountId})`)
 
     return {
       ...accountData,
@@ -155,6 +160,14 @@ class GeminiApiAccountService {
         : updates.baseUrl
     }
 
+    // 处理 disableAutoProtection 布尔值转字符串
+    if (updates.disableAutoProtection !== undefined) {
+      updates.disableAutoProtection =
+        updates.disableAutoProtection === true || updates.disableAutoProtection === 'true'
+          ? 'true'
+          : 'false'
+    }
+
     // 更新 Redis
     const client = redis.getClientSafe()
     const key = `${this.ACCOUNT_KEY_PREFIX}${accountId}`
@@ -172,6 +185,9 @@ class GeminiApiAccountService {
 
     // 从共享账户列表中移除
     await client.srem(this.SHARED_ACCOUNTS_KEY, accountId)
+
+    // 从索引中移除
+    await redis.removeFromIndex('gemini_api_account:index', accountId)
 
     // 删除账户数据
     await client.del(key)
@@ -224,11 +240,17 @@ class GeminiApiAccountService {
     }
 
     // 直接从 Redis 获取所有账户（包括非共享账户）
-    const keys = await getPrimaryPrefixedRedisKeys(client, this.ACCOUNT_KEY_PREFIX)
-    for (const key of keys) {
-      const accountId = key.replace(this.ACCOUNT_KEY_PREFIX, '')
+    const allAccountIds = await redis.getAllIdsByIndex(
+      'gemini_api_account:index',
+      `${this.ACCOUNT_KEY_PREFIX}*`,
+      /^gemini_api_account:(.+)$/
+    )
+    const keys = allAccountIds.map((id) => `${this.ACCOUNT_KEY_PREFIX}${id}`)
+    const dataList = await redis.batchHgetallChunked(keys)
+    for (let i = 0; i < allAccountIds.length; i++) {
+      const accountId = allAccountIds[i]
       if (!accountIds.includes(accountId)) {
-        const accountData = await client.hgetall(key)
+        const accountData = dataList[i]
         if (accountData && accountData.id) {
           // 过滤非活跃账户
           if (includeInactive || accountData.isActive === 'true') {
@@ -299,6 +321,17 @@ class GeminiApiAccountService {
     }
 
     if (isLimited) {
+      // disableAutoProtection 检查（仅在设置限流时）
+      if (account.disableAutoProtection === true || account.disableAutoProtection === 'true') {
+        logger.info(
+          `🛡️ Account ${accountId} has auto-protection disabled, skipping setAccountRateLimited`
+        )
+        upstreamErrorHelper
+          .recordErrorHistory(accountId, 'gemini-api', 429, 'rate_limit')
+          .catch(() => {})
+        return
+      }
+
       const rateLimitDuration = duration || parseInt(account.rateLimitDuration) || 60
       const now = new Date()
       const resetAt = new Date(now.getTime() + rateLimitDuration * 60000)
@@ -335,6 +368,17 @@ class GeminiApiAccountService {
   async markAccountUnauthorized(accountId, reason = 'Gemini API账号认证失败（401错误）') {
     const account = await this.getAccount(accountId)
     if (!account) {
+      return
+    }
+
+    // disableAutoProtection 检查
+    if (account.disableAutoProtection === true || account.disableAutoProtection === 'true') {
+      logger.info(
+        `🛡️ Account ${accountId} has auto-protection disabled, skipping markAccountUnauthorized`
+      )
+      upstreamErrorHelper
+        .recordErrorHistory(accountId, 'gemini-api', 401, 'auth_error')
+        .catch(() => {})
       return
     }
 
@@ -447,6 +491,9 @@ class GeminiApiAccountService {
 
     await this.updateAccount(accountId, updates)
     logger.info(`✅ Reset all error status for Gemini-API account ${accountId}`)
+
+    // 清除临时不可用状态
+    await upstreamErrorHelper.clearTempUnavailable(accountId, 'gemini-api').catch(() => {})
 
     // 发送 Webhook 通知
     try {
@@ -576,6 +623,9 @@ class GeminiApiAccountService {
 
     // 保存账户数据
     await client.hset(key, accountData)
+
+    // 添加到索引
+    await redis.addToIndex('gemini_api_account:index', accountId)
 
     // 添加到共享账户列表
     if (accountData.accountType === 'shared') {

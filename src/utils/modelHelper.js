@@ -188,14 +188,73 @@ function isOpus45OrNewer(modelName) {
   return false
 }
 
+/**
+ * 判断某个 model 名称是否属于 Anthropic Claude 系列模型。
+ *
+ * 用于 API Key 维度的限额/统计（Claude 周费用）。这里刻意覆盖以下命名：
+ * - 标准 Anthropic 模型：claude-*，包括 claude-3-opus、claude-sonnet-*、claude-haiku-* 等
+ * - Bedrock 模型：{region}.anthropic.claude-... / anthropic.claude-...
+ * - 少数情况下 model 字段可能只包含家族关键词（sonnet/haiku/opus），也视为 Claude 系列
+ *
+ * 注意：会先去掉支持的 vendor 前缀（例如 "ccr,"）。
+ */
+function isClaudeFamilyModel(modelName) {
+  if (!modelName || typeof modelName !== 'string') {
+    return false
+  }
+
+  const { baseModel } = parseVendorPrefixedModel(modelName)
+  const m = (baseModel || '').trim().toLowerCase()
+  if (!m) {
+    return false
+  }
+
+  // Bedrock 模型格式
+  if (
+    m.includes('.anthropic.claude-') ||
+    m.startsWith('anthropic.claude-') ||
+    m.includes('.claude-')
+  ) {
+    return true
+  }
+
+  // 标准 Anthropic 模型 ID
+  if (m.startsWith('claude-') || m.includes('claude-')) {
+    return true
+  }
+
+  // 兜底：某些下游链路里 model 字段可能不带 "claude-" 前缀，但仍包含家族关键词。
+  if (m.includes('opus') || m.includes('sonnet') || m.includes('haiku')) {
+    return true
+  }
+
+  return false
+}
+
+/**
+ * 参与「按模型独立限流」的模型家族。
+ *
+ * Anthropic 对这些模型分别下发独立的（通常是周级）限额：命中其中一个的 429，
+ * 只代表该模型不可用，不代表整个账号耗尽配额。因此必须记入该家族专属的限流桶，
+ * 而不能改写为账号级限流（那会把账号上的其它模型一并停掉）。
+ */
 const RATE_LIMITED_MODEL_FAMILIES = ['opus', 'sonnet', 'haiku', 'fable']
 
+/**
+ * 解析模型名所属的限流家族（会先去除 vendor 前缀）。
+ * @param {string} modelName - 模型名，如 claude-sonnet-4-5
+ * @returns {string|null} - 'opus' | 'sonnet' | 'haiku' | 'fable'，无法识别时返回 null
+ */
 function getRateLimitModelFamily(modelName) {
   if (!modelName || typeof modelName !== 'string') {
     return null
   }
 
   const baseModel = (getEffectiveModel(modelName) || '').toLowerCase()
+  if (!baseModel) {
+    return null
+  }
+
   return RATE_LIMITED_MODEL_FAMILIES.find((family) => baseModel.includes(family)) || null
 }
 
@@ -205,6 +264,7 @@ module.exports = {
   getEffectiveModel,
   getVendorType,
   isOpus45OrNewer,
+  isClaudeFamilyModel,
   RATE_LIMITED_MODEL_FAMILIES,
   getRateLimitModelFamily
 }

@@ -5,6 +5,7 @@ const claudeConsoleAccountService = require('../../services/claudeConsoleAccount
 const geminiAccountService = require('../../services/geminiAccountService')
 const openaiAccountService = require('../../services/openaiAccountService')
 const droidAccountService = require('../../services/droidAccountService')
+const grokAccountService = require('../../services/grokAccountService')
 const { authenticateAdmin } = require('../../middleware/auth')
 const logger = require('../../utils/logger')
 
@@ -106,6 +107,9 @@ router.get('/:groupId/members', authenticateAdmin, async (req, res) => {
         case 'droid':
           account = await droidAccountService.getAccount(memberId)
           break
+        case 'grok':
+          account = await grokAccountService.getAccount(memberId, { includeSecrets: false })
+          break
         case 'gemini':
           account = await geminiAccountService.getAccount(memberId)
           break
@@ -136,6 +140,9 @@ router.get('/:groupId/members', authenticateAdmin, async (req, res) => {
       }
       if (!account && group.platform !== 'droid') {
         account = await droidAccountService.getAccount(memberId)
+      }
+      if (!account && group.platform !== 'grok') {
+        account = await grokAccountService.getAccount(memberId, { includeSecrets: false })
       }
 
       if (account) {

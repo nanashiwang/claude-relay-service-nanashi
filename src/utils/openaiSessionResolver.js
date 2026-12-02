@@ -1,7 +1,12 @@
 const crypto = require('crypto')
 
 const SESSION_HEADER_KEYS = ['session_id', 'x-session-id', 'x-session_id']
-const SESSION_BODY_KEYS = ['prompt_cache_key', 'session_id', 'conversation_id', 'previous_response_id']
+const SESSION_BODY_KEYS = [
+  'prompt_cache_key',
+  'session_id',
+  'conversation_id',
+  'previous_response_id'
+]
 const METADATA_SESSION_KEYS = ['conversation_id', 'session_id', 'thread_id', 'chat_id', 'user_id']
 const OBJECT_ID_KEYS = ['id', 'key', 'value', 'prompt_cache_key', 'cache_key']
 const MAX_SESSION_VALUE_LENGTH = 2048

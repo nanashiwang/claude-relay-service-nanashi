@@ -47,6 +47,51 @@
             </p>
           </div>
 
+          <!-- 服务倍率设置 -->
+          <div
+            class="rounded-lg border border-purple-200 bg-gradient-to-r from-purple-50 to-indigo-50 p-3 dark:border-purple-700 dark:from-purple-900/20 dark:to-indigo-900/20 sm:p-4"
+          >
+            <div class="flex items-center justify-between">
+              <div class="flex items-center gap-2">
+                <input
+                  id="editEnableServiceRates"
+                  v-model="enableServiceRates"
+                  class="h-4 w-4 rounded border-gray-300 bg-gray-100 text-purple-600 focus:ring-purple-500"
+                  type="checkbox"
+                />
+                <label
+                  class="cursor-pointer text-sm font-semibold text-gray-700 dark:text-gray-300"
+                  for="editEnableServiceRates"
+                >
+                  自定义服务倍率
+                </label>
+              </div>
+              <span class="text-xs text-gray-500 dark:text-gray-400">
+                与全局倍率相乘，用于 VIP 折扣等（如全局1.5 × Key倍率0.8 = 1.2）
+              </span>
+            </div>
+            <div v-if="enableServiceRates" class="mt-3 space-y-2">
+              <div
+                v-for="service in availableServices"
+                :key="service.key"
+                class="flex items-center gap-2"
+              >
+                <span class="w-20 text-xs text-gray-600 dark:text-gray-400">{{
+                  service.label
+                }}</span>
+                <input
+                  v-model.number="form.serviceRates[service.key]"
+                  class="form-input w-24 border-gray-300 text-sm dark:border-gray-600 dark:bg-gray-700 dark:text-gray-200"
+                  min="0"
+                  placeholder="1.0"
+                  step="0.1"
+                  type="number"
+                />
+                <span class="text-xs text-gray-400">默认 1.0</span>
+              </div>
+            </div>
+          </div>
+
           <!-- 所有者选择 -->
           <div>
             <label
@@ -324,7 +369,7 @@
 
           <div>
             <label class="mb-3 block text-sm font-semibold text-gray-700 dark:text-gray-300"
-              >Opus 模型周费用限制 (美元)</label
+              >Claude 模型周费用限制 (美元)</label
             >
             <div class="space-y-3">
               <div class="flex gap-2">
@@ -366,8 +411,43 @@
                 type="number"
               />
               <p class="text-xs text-gray-500 dark:text-gray-400">
-                设置 Opus 模型的周费用限制（周一到周日），仅限 Claude 官方账户，0 或留空表示无限制
+                设置 Claude 模型的周费用限制，仅对 Claude 模型请求生效，0 或留空表示无限制
               </p>
+              <div
+                v-if="form.weeklyOpusCostLimit && Number(form.weeklyOpusCostLimit) > 0"
+                class="mt-3 flex gap-3"
+              >
+                <div class="flex-1">
+                  <label class="mb-1 block text-xs font-medium text-gray-600 dark:text-gray-400"
+                    >重置日</label
+                  >
+                  <select
+                    v-model="form.weeklyResetDay"
+                    class="form-input w-full border-gray-300 text-sm dark:border-gray-600 dark:bg-gray-700 dark:text-gray-200"
+                  >
+                    <option :value="1">周一</option>
+                    <option :value="2">周二</option>
+                    <option :value="3">周三</option>
+                    <option :value="4">周四</option>
+                    <option :value="5">周五</option>
+                    <option :value="6">周六</option>
+                    <option :value="7">周日</option>
+                  </select>
+                </div>
+                <div class="flex-1">
+                  <label class="mb-1 block text-xs font-medium text-gray-600 dark:text-gray-400"
+                    >重置时间 (UTC+8)</label
+                  >
+                  <select
+                    v-model="form.weeklyResetHour"
+                    class="form-input w-full border-gray-300 text-sm dark:border-gray-600 dark:bg-gray-700 dark:text-gray-200"
+                  >
+                    <option v-for="h in 24" :key="h - 1" :value="h - 1">
+                      {{ String(h - 1).padStart(2, '0') }}:00
+                    </option>
+                  </select>
+                </div>
+              </div>
             </div>
           </div>
 
@@ -419,6 +499,7 @@
                   class="mr-2 rounded text-blue-600 focus:ring-blue-500 dark:border-gray-600 dark:bg-gray-700"
                   type="checkbox"
                   value="claude"
+                  @change="updatePermissions"
                 />
                 <span class="text-sm text-gray-700 dark:text-gray-300">Claude</span>
               </label>
@@ -428,6 +509,7 @@
                   class="mr-2 rounded text-blue-600 focus:ring-blue-500 dark:border-gray-600 dark:bg-gray-700"
                   type="checkbox"
                   value="gemini"
+                  @change="updatePermissions"
                 />
                 <span class="text-sm text-gray-700 dark:text-gray-300">Gemini</span>
               </label>
@@ -437,6 +519,7 @@
                   class="mr-2 rounded text-blue-600 focus:ring-blue-500 dark:border-gray-600 dark:bg-gray-700"
                   type="checkbox"
                   value="openai"
+                  @change="updatePermissions"
                 />
                 <span class="text-sm text-gray-700 dark:text-gray-300">OpenAI</span>
               </label>
@@ -446,13 +529,230 @@
                   class="mr-2 rounded text-blue-600 focus:ring-blue-500 dark:border-gray-600 dark:bg-gray-700"
                   type="checkbox"
                   value="droid"
+                  @change="updatePermissions"
                 />
                 <span class="text-sm text-gray-700 dark:text-gray-300">Droid</span>
+              </label>
+              <label class="flex cursor-pointer items-center">
+                <input
+                  v-model="form.permissions"
+                  class="mr-2 rounded text-blue-600 focus:ring-blue-500 dark:border-gray-600 dark:bg-gray-700"
+                  type="checkbox"
+                  value="grok"
+                  @change="updatePermissions"
+                />
+                <span class="text-sm text-gray-700 dark:text-gray-300">Grok</span>
               </label>
             </div>
             <p class="mt-2 text-xs text-gray-500 dark:text-gray-400">
               不选择任何服务表示允许访问全部服务
             </p>
+          </div>
+
+          <div
+            class="rounded-lg border border-emerald-200 bg-emerald-50 p-3 dark:border-emerald-700 dark:bg-emerald-900/20"
+          >
+            <div class="mb-3 flex items-center gap-2">
+              <div
+                class="flex h-6 w-6 flex-shrink-0 items-center justify-center rounded bg-emerald-500"
+              >
+                <i class="fas fa-sliders-h text-xs text-white" />
+              </div>
+              <h4 class="text-sm font-semibold text-gray-800 dark:text-gray-200">
+                OpenAI Responses 请求处理
+              </h4>
+            </div>
+
+            <div class="space-y-3">
+              <label class="flex cursor-pointer items-start gap-3">
+                <input
+                  v-model="form.enableOpenAIResponsesCodexAdaptation"
+                  class="mt-0.5 h-4 w-4 rounded border-gray-300 bg-gray-100 text-emerald-600 focus:ring-emerald-500"
+                  type="checkbox"
+                />
+                <span class="flex-1">
+                  <span class="block text-sm font-medium text-gray-700 dark:text-gray-300">
+                    <span class="inline-flex items-center gap-1">
+                      <span>非 Codex 请求兼容为 Codex 风格</span>
+                      <el-tooltip placement="top">
+                        <template #content>
+                          <div class="w-[250px] space-y-2 text-xs leading-relaxed">
+                            <div>只对 `/openai/responses` 和 `/openai/v1/responses` 生效。</div>
+                            <div>
+                              关闭后不再做 Codex 风格字段改写，会保留原始 `text`、`service_tier`
+                              等字段。
+                            </div>
+                            <div>
+                              普通 OpenAI 账号仍会保留必要的 `gpt-5-*` 模型名兼容，
+                              方便调度和上游请求继续命中 `gpt-5`。
+                            </div>
+                          </div>
+                        </template>
+                        <span class="inline-flex" @click.stop.prevent>
+                          <i
+                            class="fas fa-question-circle cursor-help text-xs text-gray-400 hover:text-gray-600"
+                          />
+                        </span>
+                      </el-tooltip>
+                    </span>
+                  </span>
+                </span>
+              </label>
+
+              <label class="flex cursor-pointer items-start gap-3">
+                <input
+                  v-model="form.enableOpenAIResponsesPayloadRules"
+                  class="mt-0.5 h-4 w-4 rounded border-gray-300 bg-gray-100 text-emerald-600 focus:ring-emerald-500"
+                  type="checkbox"
+                />
+                <span class="flex-1">
+                  <span class="block text-sm font-medium text-gray-700 dark:text-gray-300">
+                    <span class="inline-flex items-center gap-1">
+                      <span>启用 Payload 规则</span>
+                      <el-tooltip placement="top">
+                        <template #content>
+                          <div class="w-[240px] space-y-2 text-xs leading-relaxed">
+                            <div>开启后会按顺序写入字段。</div>
+                            <div>只填字段不填值时，会把该字段写成空字符串。</div>
+                          </div>
+                        </template>
+                        <span class="inline-flex" @click.stop.prevent>
+                          <i
+                            class="fas fa-question-circle cursor-help text-xs text-gray-400 hover:text-gray-600"
+                          />
+                        </span>
+                      </el-tooltip>
+                    </span>
+                  </span>
+                </span>
+              </label>
+
+              <div
+                v-if="form.enableOpenAIResponsesPayloadRules"
+                class="rounded-lg border border-emerald-100 bg-white/70 p-3 dark:border-emerald-800 dark:bg-gray-800/40"
+              >
+                <div class="mb-3 flex items-center justify-between">
+                  <div
+                    class="flex items-center gap-1 text-sm font-medium text-gray-700 dark:text-gray-300"
+                  >
+                    <span>Payload 规则</span>
+                    <el-tooltip placement="top">
+                      <template #content>
+                        <div class="w-[240px] space-y-2 text-xs leading-relaxed">
+                          <div>规则会按列表顺序依次执行，后面的规则可以覆盖前面的结果。</div>
+                          <div>两个开关都开启时，先做 Codex 风格兼容，再应用这里的规则。</div>
+                        </div>
+                      </template>
+                      <span class="inline-flex" @click.stop.prevent>
+                        <i
+                          class="fas fa-question-circle cursor-help text-xs text-gray-400 hover:text-gray-600"
+                        />
+                      </span>
+                    </el-tooltip>
+                  </div>
+                  <button
+                    class="rounded-lg bg-emerald-500 px-3 py-1.5 text-xs font-medium text-white transition-colors hover:bg-emerald-600"
+                    type="button"
+                    @click="addPayloadRule"
+                  >
+                    <i class="fas fa-plus mr-1" />
+                    新增规则
+                  </button>
+                </div>
+
+                <div class="space-y-3">
+                  <div
+                    v-for="(rule, index) in form.openaiResponsesPayloadRules"
+                    :key="`payload-rule-${index}`"
+                    class="rounded-lg border border-gray-200 bg-gray-50 p-3 dark:border-gray-700 dark:bg-gray-800/70"
+                  >
+                    <div class="mb-3 flex items-center justify-between">
+                      <span class="text-xs font-medium uppercase tracking-wide text-gray-500">
+                        规则 {{ index + 1 }}
+                      </span>
+                      <button
+                        class="text-sm text-red-500 transition-colors hover:text-red-600"
+                        type="button"
+                        @click="removePayloadRule(index)"
+                      >
+                        <i class="fas fa-trash-alt" />
+                      </button>
+                    </div>
+
+                    <div class="grid grid-cols-1 gap-3 lg:grid-cols-2">
+                      <div>
+                        <label
+                          class="mb-1 block text-xs font-medium text-gray-600 dark:text-gray-400"
+                        >
+                          字段路径
+                        </label>
+                        <input
+                          v-model="rule.path"
+                          class="form-input w-full border-gray-300 text-sm dark:border-gray-600 dark:bg-gray-700 dark:text-gray-200 dark:placeholder-gray-400"
+                          placeholder="例如 text.format.type"
+                          type="text"
+                        />
+                      </div>
+
+                      <div>
+                        <label
+                          class="mb-1 block text-xs font-medium text-gray-600 dark:text-gray-400"
+                        >
+                          值类型
+                        </label>
+                        <select
+                          v-model="rule.valueType"
+                          class="form-input w-full border-gray-300 text-sm dark:border-gray-600 dark:bg-gray-700 dark:text-gray-200"
+                        >
+                          <option
+                            v-for="option in payloadRuleValueTypeOptions"
+                            :key="option.value"
+                            :value="option.value"
+                          >
+                            {{ option.label }}
+                          </option>
+                        </select>
+                      </div>
+                    </div>
+
+                    <div class="mt-3">
+                      <label
+                        class="mb-1 block text-xs font-medium text-gray-600 dark:text-gray-400"
+                      >
+                        值
+                      </label>
+                      <textarea
+                        v-if="rule.valueType === 'json'"
+                        v-model="rule.value"
+                        class="form-input w-full resize-y border-gray-300 font-mono text-sm dark:border-gray-600 dark:bg-gray-700 dark:text-gray-200 dark:placeholder-gray-400"
+                        placeholder='例如 {"type":"json_schema"}'
+                        rows="4"
+                      />
+                      <input
+                        v-else
+                        v-model="rule.value"
+                        class="form-input w-full border-gray-300 text-sm dark:border-gray-600 dark:bg-gray-700 dark:text-gray-200 dark:placeholder-gray-400"
+                        :placeholder="
+                          rule.valueType === 'boolean'
+                            ? 'true 或 false'
+                            : rule.valueType === 'number'
+                              ? '例如 123'
+                              : '留空则写入空字符串'
+                        "
+                        type="text"
+                      />
+                    </div>
+                  </div>
+
+                  <div
+                    v-if="form.openaiResponsesPayloadRules.length === 0"
+                    class="rounded-lg border border-dashed border-emerald-200 px-4 py-6 text-center text-sm text-gray-500 dark:border-emerald-800 dark:text-gray-400"
+                  >
+                    还没有规则，点右上角新增一条。
+                  </div>
+                </div>
+              </div>
+            </div>
           </div>
 
           <div>
@@ -546,6 +846,20 @@
                   :groups="localAccounts.droidGroups"
                   placeholder="请选择Droid账号"
                   platform="droid"
+                />
+              </div>
+              <div>
+                <label class="mb-1 block text-sm font-medium text-gray-600 dark:text-gray-400"
+                  >Grok 专属账号</label
+                >
+                <AccountSelector
+                  v-model="form.grokAccountId"
+                  :accounts="localAccounts.grok"
+                  default-option-text="使用共享账号池"
+                  :disabled="form.permissions.length > 0 && !form.permissions.includes('grok')"
+                  :groups="localAccounts.grokGroups"
+                  placeholder="请选择Grok账号"
+                  platform="grok"
                 />
               </div>
             </div>
@@ -781,16 +1095,29 @@
         </form>
       </div>
     </div>
+
+    <!-- ConfirmModal -->
+    <ConfirmModal
+      :cancel-text="confirmModalConfig.cancelText"
+      :confirm-text="confirmModalConfig.confirmText"
+      :message="confirmModalConfig.message"
+      :show="showConfirmModal"
+      :title="confirmModalConfig.title"
+      :type="confirmModalConfig.type"
+      @cancel="handleCancelModal"
+      @confirm="handleConfirmModal"
+    />
   </Teleport>
 </template>
 
 <script setup>
-import { ref, reactive, computed, onMounted } from 'vue'
-import { showToast } from '@/utils/toast'
+import { ref, reactive, computed, onMounted, watch } from 'vue'
+import { showToast } from '@/utils/tools'
 import { useClientsStore } from '@/stores/clients'
 import { useApiKeysStore } from '@/stores/apiKeys'
-import { apiClient } from '@/config/api'
+import * as httpApis from '@/utils/http_apis'
 import AccountSelector from '@/components/common/AccountSelector.vue'
+import ConfirmModal from '@/components/common/ConfirmModal.vue'
 
 const props = defineProps({
   apiKey: {
@@ -821,16 +1148,52 @@ const clientsStore = useClientsStore()
 const apiKeysStore = useApiKeysStore()
 const loading = ref(false)
 const accountsLoading = ref(false)
+
+// ConfirmModal 状态
+const showConfirmModal = ref(false)
+const confirmModalConfig = ref({
+  title: '',
+  message: '',
+  type: 'primary',
+  confirmText: '确认',
+  cancelText: '取消'
+})
+const confirmResolve = ref(null)
+
+const showConfirm = (
+  title,
+  message,
+  confirmText = '确认',
+  cancelText = '取消',
+  type = 'primary'
+) => {
+  return new Promise((resolve) => {
+    confirmModalConfig.value = { title, message, confirmText, cancelText, type }
+    confirmResolve.value = resolve
+    showConfirmModal.value = true
+  })
+}
+const handleConfirmModal = () => {
+  showConfirmModal.value = false
+  confirmResolve.value?.(true)
+}
+const handleCancelModal = () => {
+  showConfirmModal.value = false
+  confirmResolve.value?.(false)
+}
+
 const localAccounts = ref({
   claude: [],
   gemini: [],
   openai: [],
   bedrock: [],
   droid: [],
+  grok: [],
   claudeGroups: [],
   geminiGroups: [],
   openaiGroups: [],
-  droidGroups: []
+  droidGroups: [],
+  grokGroups: []
 })
 
 // 支持的客户端列表
@@ -848,9 +1211,35 @@ const unselectedTags = computed(() => {
   return availableTags.value.filter((tag) => !form.tags.includes(tag))
 })
 
+// 服务倍率相关
+const enableServiceRates = ref(false)
+const availableServices = [
+  { key: 'claude', label: 'Claude' },
+  { key: 'gemini', label: 'Gemini' },
+  { key: 'codex', label: 'Codex' },
+  { key: 'droid', label: 'Droid' },
+  { key: 'bedrock', label: 'Bedrock' },
+  { key: 'azure', label: 'Azure' },
+  { key: 'ccr', label: 'CCR' }
+]
+
+const payloadRuleValueTypeOptions = [
+  { value: 'string', label: '字符串' },
+  { value: 'number', label: '数字' },
+  { value: 'boolean', label: '布尔' },
+  { value: 'json', label: 'JSON' }
+]
+
+const createEmptyPayloadRule = () => ({
+  path: '',
+  valueType: 'string',
+  value: ''
+})
+
 // 表单数据
 const form = reactive({
   name: '',
+  serviceRates: {}, // API Key 级别服务倍率
   tokenLimit: '', // 保留用于检测历史数据
   rateLimitWindow: '',
   rateLimitRequests: '',
@@ -859,12 +1248,15 @@ const form = reactive({
   dailyCostLimit: '',
   totalCostLimit: '',
   weeklyOpusCostLimit: '',
+  weeklyResetDay: 1,
+  weeklyResetHour: 0,
   permissions: [], // 数组格式，空数组表示全部服务
   claudeAccountId: '',
   geminiAccountId: '',
   openaiAccountId: '',
   bedrockAccountId: '',
   droidAccountId: '',
+  grokAccountId: '',
   enableModelRestriction: false,
   restrictedModels: [],
   modelInput: '',
@@ -877,6 +1269,11 @@ const form = reactive({
   isActive: true,
   ownerId: '' // 新增：所有者ID
 })
+
+// 更新权限（数组格式，空数组=全部服务）
+const updatePermissions = () => {
+  // form.permissions 已经是数组，由 v-model 自动管理
+}
 
 // 添加限制的模型
 const addRestrictedModel = () => {
@@ -935,22 +1332,84 @@ const removeTag = (index) => {
   form.tags.splice(index, 1)
 }
 
+const addPayloadRule = () => {
+  form.openaiResponsesPayloadRules.push(createEmptyPayloadRule())
+}
+
+const removePayloadRule = (index) => {
+  form.openaiResponsesPayloadRules.splice(index, 1)
+}
+
+const normalizePayloadRule = (rule = {}) => ({
+  path: typeof rule.path === 'string' ? rule.path.trim() : '',
+  valueType:
+    typeof rule.valueType === 'string' &&
+    payloadRuleValueTypeOptions.some((option) => option.value === rule.valueType)
+      ? rule.valueType
+      : 'string',
+  value: rule.value === undefined || rule.value === null ? '' : String(rule.value)
+})
+
+const buildPayloadRulesForSubmit = () => {
+  const normalizedRules = form.openaiResponsesPayloadRules
+    .map((rule) => normalizePayloadRule(rule))
+    .filter((rule) => rule.path)
+
+  for (const rule of normalizedRules) {
+    if (rule.value === '') {
+      continue
+    }
+
+    if (rule.valueType === 'number') {
+      if (!Number.isFinite(Number(rule.value))) {
+        showToast(`字段 ${rule.path} 的值不是合法数字`, 'error')
+        return null
+      }
+      continue
+    }
+
+    if (rule.valueType === 'boolean') {
+      const normalized = rule.value.trim().toLowerCase()
+      if (normalized !== 'true' && normalized !== 'false') {
+        showToast(`字段 ${rule.path} 的值必须是 true 或 false`, 'error')
+        return null
+      }
+      continue
+    }
+
+    if (rule.valueType === 'json') {
+      try {
+        JSON.parse(rule.value)
+      } catch (error) {
+        showToast(`字段 ${rule.path} 的值不是合法 JSON`, 'error')
+        return null
+      }
+    }
+  }
+
+  return normalizedRules
+}
+
+watch(
+  () => form.enableOpenAIResponsesPayloadRules,
+  (enabled) => {
+    if (enabled && form.openaiResponsesPayloadRules.length === 0) {
+      addPayloadRule()
+    }
+  }
+)
+
 // 更新 API Key
 const updateApiKey = async () => {
   // 检查是否设置了时间窗口但费用限制为0
   if (form.rateLimitWindow && (!form.rateLimitCost || parseFloat(form.rateLimitCost) === 0)) {
-    let confirmed = false
-    if (window.showConfirm) {
-      confirmed = await window.showConfirm(
-        '费用限制提醒',
-        '您设置了时间窗口但费用限制为0，这意味着不会有费用限制。\n\n是否继续？',
-        '继续保存',
-        '返回修改'
-      )
-    } else {
-      // 降级方案
-      confirmed = confirm('您设置了时间窗口但费用限制为0，这意味着不会有费用限制。\n是否继续？')
-    }
+    const confirmed = await showConfirm(
+      '费用限制提醒',
+      '您设置了时间窗口但费用限制为0，这意味着不会有费用限制。\n\n是否继续？',
+      '继续保存',
+      '返回修改',
+      'warning'
+    )
     if (!confirmed) {
       return
     }
@@ -960,8 +1419,25 @@ const updateApiKey = async () => {
 
   try {
     // 准备提交的数据
+    // 过滤掉空值的服务倍率
+    const filteredServiceRates = {}
+    if (enableServiceRates.value) {
+      for (const [key, value] of Object.entries(form.serviceRates)) {
+        if (value !== null && value !== undefined && value !== '') {
+          filteredServiceRates[key] = value
+        }
+      }
+    }
+
+    const payloadRules = buildPayloadRulesForSubmit()
+    if (payloadRules === null) {
+      loading.value = false
+      return
+    }
+
     const data = {
       name: form.name, // 添加名称字段
+      serviceRates: filteredServiceRates,
       tokenLimit: 0, // 清除历史token限制
       rateLimitWindow:
         form.rateLimitWindow !== '' && form.rateLimitWindow !== null
@@ -991,6 +1467,12 @@ const updateApiKey = async () => {
         form.weeklyOpusCostLimit !== '' && form.weeklyOpusCostLimit !== null
           ? parseFloat(form.weeklyOpusCostLimit)
           : 0,
+      weeklyResetDay: form.weeklyResetDay,
+      weeklyResetHour: form.weeklyResetHour,
+      enableOpenAIResponsesCodexAdaptation: form.enableOpenAIResponsesCodexAdaptation,
+      enableOpenAIResponsesPayloadRules: form.enableOpenAIResponsesPayloadRules,
+      // 规则内容独立持久化，关闭开关时也要保留已保存的休眠规则。
+      openaiResponsesPayloadRules: payloadRules,
       permissions: form.permissions,
       tags: form.tags
     }
@@ -1043,6 +1525,12 @@ const updateApiKey = async () => {
       data.droidAccountId = null
     }
 
+    if (form.grokAccountId) {
+      data.grokAccountId = form.grokAccountId
+    } else {
+      data.grokAccountId = null
+    }
+
     // 模型限制 - 始终提交这些字段
     data.enableModelRestriction = form.enableModelRestriction
     data.restrictedModels = form.restrictedModels
@@ -1065,7 +1553,7 @@ const updateApiKey = async () => {
       data.ownerId = form.ownerId
     }
 
-    const result = await apiClient.put(`/admin/api-keys/${props.apiKey.id}`, data)
+    const result = await httpApis.updateApiKeyApi(props.apiKey.id, data)
 
     if (result.success) {
       emit('success')
@@ -1099,17 +1587,19 @@ const refreshAccounts = async () => {
       openaiResponsesData,
       bedrockData,
       droidData,
+      grokData,
       groupsData
     ] = await Promise.all([
-      apiClient.get('/admin/claude-accounts', { params: lightweightAccountParams }),
-      apiClient.get('/admin/claude-console-accounts', { params: lightweightAccountParams }),
-      apiClient.get('/admin/gemini-accounts', { params: lightweightAccountParams }),
-      apiClient.get('/admin/gemini-api-accounts', { params: lightweightAccountParams }),
-      apiClient.get('/admin/openai-accounts', { params: lightweightAccountParams }),
-      apiClient.get('/admin/openai-responses-accounts', { params: lightweightAccountParams }),
-      apiClient.get('/admin/bedrock-accounts', { params: lightweightAccountParams }),
-      apiClient.get('/admin/droid-accounts', { params: lightweightAccountParams }),
-      apiClient.get('/admin/account-groups')
+      httpApis.getClaudeAccountsApi(lightweightAccountParams),
+      httpApis.getClaudeConsoleAccountsApi(lightweightAccountParams),
+      httpApis.getGeminiAccountsApi(lightweightAccountParams),
+      httpApis.getGeminiApiAccountsApi(lightweightAccountParams),
+      httpApis.getOpenAIAccountsApi(lightweightAccountParams),
+      httpApis.getOpenAIResponsesAccountsApi(lightweightAccountParams),
+      httpApis.getBedrockAccountsApi(lightweightAccountParams),
+      httpApis.getDroidAccountsApi(lightweightAccountParams),
+      httpApis.getGrokAccountsApi(lightweightAccountParams),
+      httpApis.getAccountGroupsApi()
     ])
 
     // 合并Claude OAuth账户和Claude Console账户
@@ -1202,6 +1692,14 @@ const refreshAccounts = async () => {
       }))
     }
 
+    if (grokData.success) {
+      localAccounts.value.grok = (grokData.data || []).map((account) => ({
+        ...account,
+        platform: 'grok',
+        isDedicated: account.accountType === 'dedicated'
+      }))
+    }
+
     // 处理分组数据
     if (groupsData.success) {
       const allGroups = groupsData.data || []
@@ -1209,6 +1707,7 @@ const refreshAccounts = async () => {
       localAccounts.value.geminiGroups = allGroups.filter((g) => g.platform === 'gemini')
       localAccounts.value.openaiGroups = allGroups.filter((g) => g.platform === 'openai')
       localAccounts.value.droidGroups = allGroups.filter((g) => g.platform === 'droid')
+      localAccounts.value.grokGroups = allGroups.filter((g) => g.platform === 'grok')
     }
 
     showToast('账号列表已刷新', 'success')
@@ -1222,7 +1721,7 @@ const refreshAccounts = async () => {
 // 加载用户列表
 const loadUsers = async () => {
   try {
-    const response = await apiClient.get('/admin/users')
+    const response = await httpApis.getUsersApi()
     if (response.success) {
       availableUsers.value = response.data || []
     }
@@ -1306,6 +1805,8 @@ onMounted(async () => {
   // 使用缓存的账号数据，不自动刷新（用户可点击"刷新账号"按钮手动刷新）
 
   form.name = props.apiKey.name
+  form.serviceRates = props.apiKey.serviceRates || {}
+  enableServiceRates.value = Object.keys(form.serviceRates).length > 0
 
   // 处理速率限制迁移：如果有tokenLimit且没有rateLimitCost，提示用户
   form.tokenLimit = props.apiKey.tokenLimit || ''
@@ -1323,9 +1824,11 @@ onMounted(async () => {
   form.dailyCostLimit = props.apiKey.dailyCostLimit || ''
   form.totalCostLimit = props.apiKey.totalCostLimit || ''
   form.weeklyOpusCostLimit = props.apiKey.weeklyOpusCostLimit || ''
+  form.weeklyResetDay = props.apiKey.weeklyResetDay || 1
+  form.weeklyResetHour = props.apiKey.weeklyResetHour || 0
   // 处理权限数据，兼容旧格式（字符串）和新格式（数组）
   // 有效的权限值
-  const VALID_PERMS = ['claude', 'gemini', 'openai', 'droid']
+  const VALID_PERMS = ['claude', 'gemini', 'openai', 'droid', 'grok']
   let perms = props.apiKey.permissions
   // 如果是字符串，尝试 JSON.parse（Redis 可能返回 "[]" 或 "[\"gemini\"]"）
   if (typeof perms === 'string') {
@@ -1337,6 +1840,12 @@ onMounted(async () => {
       } catch {
         perms = VALID_PERMS.includes(perms) ? [perms] : []
       }
+    } else if (perms.includes(',')) {
+      // 兼容逗号分隔格式（如 "claude,openai"）
+      perms = perms
+        .split(',')
+        .map((p) => p.trim())
+        .filter((p) => VALID_PERMS.includes(p))
     } else if (VALID_PERMS.includes(perms)) {
       perms = [perms]
     } else {
@@ -1362,6 +1871,7 @@ onMounted(async () => {
 
   form.bedrockAccountId = props.apiKey.bedrockAccountId || ''
   form.droidAccountId = props.apiKey.droidAccountId || ''
+  form.grokAccountId = props.apiKey.grokAccountId || ''
   form.restrictedModels = props.apiKey.restrictedModels || []
   form.allowedClients = props.apiKey.allowedClients || []
   form.tags = props.apiKey.tags || []
@@ -1371,20 +1881,18 @@ onMounted(async () => {
   form.enableClientRestriction =
     props.apiKey.enableClientRestriction === true || props.apiKey.enableClientRestriction === 'true'
   form.enableOpenAIResponsesCodexAdaptation =
-    props.apiKey.enableOpenAIResponsesCodexAdaptation === undefined
-      ? true
-      : props.apiKey.enableOpenAIResponsesCodexAdaptation === true ||
-        props.apiKey.enableOpenAIResponsesCodexAdaptation === 'true'
+    props.apiKey.enableOpenAIResponsesCodexAdaptation === undefined ||
+    props.apiKey.enableOpenAIResponsesCodexAdaptation === true ||
+    props.apiKey.enableOpenAIResponsesCodexAdaptation === 'true'
   form.enableOpenAIResponsesPayloadRules =
     props.apiKey.enableOpenAIResponsesPayloadRules === true ||
     props.apiKey.enableOpenAIResponsesPayloadRules === 'true'
   form.openaiResponsesPayloadRules = Array.isArray(props.apiKey.openaiResponsesPayloadRules)
-    ? props.apiKey.openaiResponsesPayloadRules.map((rule) => ({
-        path: rule.path || '',
-        valueType: rule.valueType || 'string',
-        value: rule.value === undefined || rule.value === null ? '' : String(rule.value)
-      }))
+    ? props.apiKey.openaiResponsesPayloadRules.map((rule) => normalizePayloadRule(rule))
     : []
+  if (form.enableOpenAIResponsesPayloadRules && form.openaiResponsesPayloadRules.length === 0) {
+    addPayloadRule()
+  }
   // 初始化活跃状态，默认为 true（强制转换为布尔值，因为Redis返回字符串）
   form.isActive =
     props.apiKey.isActive === undefined ||
@@ -1395,7 +1903,3 @@ onMounted(async () => {
   form.ownerId = props.apiKey.userId || 'admin'
 })
 </script>
-
-<style scoped>
-/* 表单样式由全局样式提供 */
-</style>

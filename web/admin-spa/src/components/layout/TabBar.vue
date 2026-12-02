@@ -62,7 +62,9 @@ const tabs = computed(() => {
       name: '账号池健康',
       shortName: '健康',
       icon: 'fas fa-heart-pulse'
-    }
+    },
+    { key: 'requestDetails', name: '请求明细', shortName: '明细', icon: 'fas fa-table' },
+    { key: 'quotaCards', name: '额度卡', shortName: '额度卡', icon: 'fas fa-ticket-alt' }
   ]
 
   // 只有在 LDAP 启用时才显示用户管理
@@ -75,15 +77,8 @@ const tabs = computed(() => {
     })
   }
 
-  baseTabs.push(
-    { key: 'tutorial', name: '使用教程', shortName: '教程', icon: 'fas fa-graduation-cap' },
-    { key: 'settings', name: '系统设置', shortName: '设置', icon: 'fas fa-cogs' }
-  )
+  baseTabs.push({ key: 'settings', name: '系统设置', shortName: '设置', icon: 'fas fa-cogs' })
 
   return baseTabs
 })
 </script>
-
-<style scoped>
-/* 使用全局样式中定义的 .tab-btn 类 */
-</style>

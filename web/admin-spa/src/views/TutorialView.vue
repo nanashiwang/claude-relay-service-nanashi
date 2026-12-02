@@ -337,7 +337,11 @@
               <li>打开 Cursor → 扩展商店（Extensions）</li>
               <li>搜索 “Codex”，安装插件</li>
               <li>在插件中选择 “Use API Key”</li>
-              <li>填入 <code class="rounded bg-gray-100 px-1 dark:bg-gray-800">cr_</code> 开头的密钥并确认，即可调用</li>
+              <li>
+                填入
+                <code class="rounded bg-gray-100 px-1 dark:bg-gray-800">cr_</code>
+                开头的密钥并确认，即可调用
+              </li>
             </ol>
           </div>
         </div>
@@ -478,7 +482,9 @@
                     <li>找到适配 OpenAI 协议的 Provider</li>
                     <li>
                       添加/替换 OpenAI Base URL 为
-                      <code class="rounded bg-gray-100 px-1 dark:bg-gray-900">{{ openaiBaseUrl }}</code>
+                      <code class="rounded bg-gray-100 px-1 dark:bg-gray-900">{{
+                        openaiBaseUrl
+                      }}</code>
                     </li>
                     <li>
                       输入自己的 Key，如需模型参数则填写需要的模型（Cursor / Zcode 等工具适用）
@@ -490,15 +496,17 @@
                 >
                   <img
                     v-if="!ideToolSetupLoadFailed"
-                    :src="ideToolSetupUrl"
                     alt="IDE 工具通用设置"
                     class="w-full rounded-md border border-gray-200 shadow-sm dark:border-gray-700"
                     loading="lazy"
+                    :src="ideToolSetupUrl"
                     @error="ideToolSetupLoadFailed = true"
                   />
                   <div v-else class="text-xs text-gray-600 dark:text-gray-400">
                     未找到图片，请确保文件位于
-                    <code class="rounded bg-gray-100 px-1 dark:bg-gray-900">web/admin-spa/public/ide-tool-setup.png</code>
+                    <code class="rounded bg-gray-100 px-1 dark:bg-gray-900"
+                      >web/admin-spa/public/ide-tool-setup.png</code
+                    >
                   </div>
                 </div>
               </div>
@@ -543,8 +551,8 @@
               配置 Gemini CLI 环境变量
             </h5>
             <p class="mb-3 text-sm text-gray-700 dark:text-gray-300 sm:mb-4 sm:text-base">
-              Gemini 已配置好，可按以下命令快速配置并使用（示例密钥仅用于演示，请替换为你自己的
-              API 密钥）。
+              Gemini 已配置好，可按以下命令快速配置并使用（示例密钥仅用于演示，请替换为你自己的 API
+              密钥）。
             </p>
 
             <div class="space-y-4">
@@ -724,7 +732,9 @@
           >
             <p class="mb-3 text-sm text-gray-700 dark:text-gray-300 sm:text-base">
               编辑配置文件：
-              <code class="rounded bg-gray-100 px-1 dark:bg-gray-800">{{ openclawConfigPath }}</code>
+              <code class="rounded bg-gray-100 px-1 dark:bg-gray-800">{{
+                openclawConfigPath
+              }}</code>
             </p>
             <div
               class="overflow-x-auto rounded bg-gray-900 p-2 font-mono text-xs text-green-400 sm:p-3 sm:text-sm"

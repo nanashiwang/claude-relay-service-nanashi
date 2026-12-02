@@ -32,8 +32,7 @@ function resolveStreamInterruptionReasonFromError(
 
   const rawCode = error?.code
   const errorCode = typeof rawCode === 'string' ? rawCode.trim().toUpperCase() : ''
-  const errorMessage =
-    typeof error?.message === 'string' ? error.message.trim().toLowerCase() : ''
+  const errorMessage = typeof error?.message === 'string' ? error.message.trim().toLowerCase() : ''
 
   if (
     TIMEOUT_ERROR_CODES.has(errorCode) ||

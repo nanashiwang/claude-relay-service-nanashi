@@ -9,6 +9,7 @@ const {
   sanitizeErrorMessage,
   isAccountDisabledError
 } = require('../utils/errorSanitizer')
+const upstreamErrorHelper = require('../utils/upstreamErrorHelper')
 const userMessageQueueService = require('./userMessageQueueService')
 const { isStreamWritable } = require('../utils/streamHelper')
 const { filterForClaude } = require('../utils/headerFilter')
@@ -335,7 +336,9 @@ class ClaudeConsoleRelayService {
           `🚫 Unauthorized error detected for Claude Console account ${accountId}${autoProtectionDisabled ? ' (auto-protection disabled, skipping status change)' : ''}`
         )
         if (!autoProtectionDisabled) {
-          await claudeConsoleAccountService.markAccountUnauthorized(accountId)
+          await upstreamErrorHelper
+            .markTempUnavailable(accountId, 'claude-console', 401)
+            .catch(() => {})
         }
       } else if (accountDisabledError) {
         logger.error(
@@ -358,6 +361,14 @@ class ClaudeConsoleRelayService {
 
         if (!autoProtectionDisabled) {
           await claudeConsoleAccountService.markAccountRateLimited(accountId)
+          await upstreamErrorHelper
+            .markTempUnavailable(
+              accountId,
+              'claude-console',
+              429,
+              upstreamErrorHelper.parseRetryAfter(response.headers)
+            )
+            .catch(() => {})
         }
       } else if (response.status === 529) {
         logger.warn(
@@ -365,6 +376,18 @@ class ClaudeConsoleRelayService {
         )
         if (!autoProtectionDisabled) {
           await claudeConsoleAccountService.markAccountOverloaded(accountId)
+          await upstreamErrorHelper
+            .markTempUnavailable(accountId, 'claude-console', 529)
+            .catch(() => {})
+        }
+      } else if (response.status >= 500) {
+        logger.warn(
+          `🔥 Server error (${response.status}) detected for Claude Console account ${accountId}${autoProtectionDisabled ? ' (auto-protection disabled, skipping status change)' : ''}`
+        )
+        if (!autoProtectionDisabled) {
+          await upstreamErrorHelper
+            .markTempUnavailable(accountId, 'claude-console', response.status)
+            .catch(() => {})
         }
       } else if (response.status === 200 || response.status === 201) {
         // 如果请求成功，检查并移除错误状态
@@ -836,7 +859,9 @@ class ClaudeConsoleRelayService {
                   `🚫 [Stream] Unauthorized error detected for Claude Console account ${accountId}${autoProtectionDisabled ? ' (auto-protection disabled, skipping status change)' : ''}`
                 )
                 if (!autoProtectionDisabled) {
-                  await claudeConsoleAccountService.markAccountUnauthorized(accountId)
+                  await upstreamErrorHelper
+                    .markTempUnavailable(accountId, 'claude-console', 401)
+                    .catch(() => {})
                 }
               } else if (accountDisabledError) {
                 logger.error(
@@ -859,6 +884,14 @@ class ClaudeConsoleRelayService {
                 })
                 if (!autoProtectionDisabled) {
                   await claudeConsoleAccountService.markAccountRateLimited(accountId)
+                  await upstreamErrorHelper
+                    .markTempUnavailable(
+                      accountId,
+                      'claude-console',
+                      429,
+                      upstreamErrorHelper.parseRetryAfter(response.headers)
+                    )
+                    .catch(() => {})
                 }
               } else if (response.status === 529) {
                 logger.warn(
@@ -866,6 +899,18 @@ class ClaudeConsoleRelayService {
                 )
                 if (!autoProtectionDisabled) {
                   await claudeConsoleAccountService.markAccountOverloaded(accountId)
+                  await upstreamErrorHelper
+                    .markTempUnavailable(accountId, 'claude-console', 529)
+                    .catch(() => {})
+                }
+              } else if (response.status >= 500) {
+                logger.warn(
+                  `🔥 [Stream] Server error (${response.status}) detected for Claude Console account ${accountId}${autoProtectionDisabled ? ' (auto-protection disabled, skipping status change)' : ''}`
+                )
+                if (!autoProtectionDisabled) {
+                  await upstreamErrorHelper
+                    .markTempUnavailable(accountId, 'claude-console', response.status)
+                    .catch(() => {})
                 }
               }
 
@@ -1251,16 +1296,37 @@ class ClaudeConsoleRelayService {
 
           // 检查错误状态
           if (error.response) {
+            const catchAutoProtectionDisabled =
+              account?.disableAutoProtection === true || account?.disableAutoProtection === 'true'
             if (error.response.status === 401) {
-              claudeConsoleAccountService.markAccountUnauthorized(accountId)
+              if (!catchAutoProtectionDisabled) {
+                upstreamErrorHelper
+                  .markTempUnavailable(accountId, 'claude-console', 401)
+                  .catch(() => {})
+              }
             } else if (error.response.status === 429) {
-              claudeConsoleAccountService.markAccountRateLimited(accountId)
-              // 检查是否因为超过每日额度
-              claudeConsoleAccountService.checkQuotaUsage(accountId).catch((err) => {
-                logger.error('❌ Failed to check quota after 429 error:', err)
-              })
+              if (!catchAutoProtectionDisabled) {
+                claudeConsoleAccountService.markAccountRateLimited(accountId)
+                // 检查是否因为超过每日额度
+                claudeConsoleAccountService.checkQuotaUsage(accountId).catch((err) => {
+                  logger.error('❌ Failed to check quota after 429 error:', err)
+                })
+                upstreamErrorHelper
+                  .markTempUnavailable(
+                    accountId,
+                    'claude-console',
+                    429,
+                    upstreamErrorHelper.parseRetryAfter(error.response.headers)
+                  )
+                  .catch(() => {})
+              }
             } else if (error.response.status === 529) {
-              claudeConsoleAccountService.markAccountOverloaded(accountId)
+              if (!catchAutoProtectionDisabled) {
+                claudeConsoleAccountService.markAccountOverloaded(accountId)
+                upstreamErrorHelper
+                  .markTempUnavailable(accountId, 'claude-console', 529)
+                  .catch(() => {})
+              }
             }
           }
 
@@ -1394,8 +1460,8 @@ class ClaudeConsoleRelayService {
   }
 
   // 🧪 测试账号连接（供Admin API使用）
-  async testAccountConnection(accountId, responseStream) {
-    const { sendStreamTestRequest } = require('../utils/testPayloadHelper')
+  async testAccountConnection(accountId, responseStream, model) {
+    const { createClaudeTestPayload, sendStreamTestRequest } = require('../utils/testPayloadHelper')
 
     try {
       const account = await claudeConsoleAccountService.getAccount(accountId)
@@ -1409,14 +1475,24 @@ class ClaudeConsoleRelayService {
       const apiUrl = cleanUrl.endsWith('/v1/messages')
         ? cleanUrl
         : `${cleanUrl}/v1/messages?beta=true`
+      const payload = createClaudeTestPayload(model, { stream: true })
 
-      await sendStreamTestRequest({
+      const extraHeaders = account.userAgent ? { 'User-Agent': account.userAgent } : {}
+      const requestOptions = {
         apiUrl,
-        authorization: `Bearer ${account.apiKey}`,
         responseStream,
+        payload,
         proxyAgent: claudeConsoleAccountService._createProxyAgent(account.proxy),
-        extraHeaders: account.userAgent ? { 'User-Agent': account.userAgent } : {}
-      })
+        extraHeaders
+      }
+
+      if (account.apiKey && account.apiKey.startsWith('sk-ant-')) {
+        requestOptions.extraHeaders['x-api-key'] = account.apiKey
+      } else {
+        requestOptions.authorization = `Bearer ${account.apiKey}`
+      }
+
+      await sendStreamTestRequest(requestOptions)
     } catch (error) {
       logger.error(`❌ Test account connection failed:`, error)
       if (!responseStream.headersSent) {

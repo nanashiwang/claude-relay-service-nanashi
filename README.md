@@ -22,20 +22,6 @@
 
 ---
 
-## 💎 Claude/Codex 拼车服务推荐
-
-<div align="center">
-
-| 平台 | 类型 | 服务 | 介绍 |
-|:---|:---|:---|:---|
-| **[pincc.ai](https://pincc.ai/)** | 🏆 **官方运营** | <small>✅ Claude Code<br>✅ Codex CLI</small> | 项目直营，提供稳定的 Claude Code / Codex CLI 拼车服务 |
-| **[ctok.ai](https://ctok.ai/)** | 🤝 合作伙伴 | <small>✅ Claude Code<br>✅ Codex CLI</small> | 社区认证，提供 Claude Code / Codex CLI 拼车 |
-
-
-</div>
-
----
-
 ## ⚠️ 重要提醒
 
 **使用本项目前请仔细阅读：**
@@ -374,6 +360,31 @@ docker-compose.yml 已包含：
 
 **注意**: 如果你在国内，这一步可能需要科学上网。
 
+### 2.1 临时暂停（503/5xx）与账号级 TTL 覆盖
+
+系统会在上游异常时临时暂停账号路由，默认由全局配置控制（见 `.env.example`）：
+
+- `UPSTREAM_ERROR_503_TTL_SECONDS`
+- `UPSTREAM_ERROR_5XX_TTL_SECONDS`
+- `UPSTREAM_ERROR_OVERLOAD_TTL_SECONDS`
+- `UPSTREAM_ERROR_AUTH_TTL_SECONDS`
+- `UPSTREAM_ERROR_TIMEOUT_TTL_SECONDS`
+
+在管理后台编辑 **Claude 官方 OAuth 账号** 时，可做账号级覆盖：
+
+- `禁用该账号临时冷却`：该账号不再因 503/5xx 进入临时暂停
+- `503 冷却秒数`：留空=跟随全局，`0`=关闭该账号 503 冷却
+- `5xx 冷却秒数`：留空=跟随全局，`0`=关闭该账号 5xx 冷却
+
+优先级从高到低：
+
+1. 账号级“禁用临时冷却”
+2. 账号级 503/5xx 冷却秒数
+3. 代码调用时传入的自定义 TTL（若有）
+4. 全局环境变量默认值
+
+账户列表会显示“不可路由原因”，包含错误类型、HTTP 状态码、内部冷却总时长、剩余时间和预计恢复时间；点击 `重置状态` 可清除异常状态并恢复参与路由。
+
 ### 3. 创建API Key
 
 给每个使用者分配一个Key：
@@ -501,7 +512,7 @@ gemini  # 或其他 Gemini CLI 命令
 
 ```toml
 model_provider = "crs"
-model = "gpt-5.1-codex-max"
+model = "gpt-5.5"
 model_reasoning_effort = "high"
 disable_response_storage = true
 preferred_auth_method = "apikey"
@@ -511,21 +522,14 @@ name = "crs"
 base_url = "http://127.0.0.1:3000/openai"  # 根据实际填写你服务器的ip地址或者域名
 wire_api = "responses"
 requires_openai_auth = true
-env_key = "CRS_OAI_KEY"
 ```
 
 在 `~/.codex/auth.json` 文件中配置API密钥为 null：
 
 ```json
 {
-    "OPENAI_API_KEY": null  
+    "OPENAI_API_KEY": "后台创建的API密钥"
 }
-```
-
-环境变量设置：
-
-```bash
-export CRS_OAI_KEY="后台创建的API密钥"
 ```
 
 > ⚠️ 在通过 Nginx 反向代理 CRS 服务并使用 Codex CLI 时，需要在 http 块中添加 underscores_in_headers on;。因为 Nginx 默认会移除带下划线的请求头（如 session_id），一旦该头被丢弃，多账号环境下的粘性会话功能将失效。
@@ -546,8 +550,8 @@ Droid CLI 读取 `~/.factory/config.json`。可以在该文件中添加自定义
       "max_tokens": 64000
     },
     {
-      "model_display_name": "GPT5-Codex [crs]",
-      "model": "gpt-5-codex",
+      "model_display_name": "GPT5.5 [crs]",
+      "model": "gpt-5.5",
       "base_url": "http://127.0.0.1:3000/droid/openai",
       "api_key": "后台创建的API密钥",
       "provider": "openai",
@@ -1008,27 +1012,6 @@ proxy_request_buffering off;
 - **GitHub Issues**: 提交详细的错误信息
 - **查看文档**: 仔细阅读错误信息和文档
 - **社区讨论**: 看看其他人是否遇到类似问题
-
----
-
-## ❤️ 赞助支持
-
-如果您觉得这个项目对您有帮助，请考虑赞助支持项目的持续开发。您的支持是我们最大的动力！
-
-<div align="center">
-
-<a href="https://afdian.com/a/claude-relay-service" target="_blank">
-  <img src="https://img.shields.io/badge/请我喝杯咖啡-爱发电-946ce6?style=for-the-badge&logo=buy-me-a-coffee&logoColor=white" alt="Sponsor">
-</a>
-
-<table>
-  <tr>
-    <td><img src="docs/sponsoring/wechat.jpg" width="200" alt="wechat" /></td>
-    <td><img src="docs/sponsoring/alipay.jpg" width="200" alt="alipay" /></td>
-  </tr>
-</table>
-
-</div>
 
 ---
 

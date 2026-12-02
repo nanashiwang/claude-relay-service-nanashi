@@ -6,6 +6,8 @@ const azureOpenaiAccountService = require('../services/azureOpenaiAccountService
 const azureOpenaiRelayService = require('../services/azureOpenaiRelayService')
 const apiKeyService = require('../services/apiKeyService')
 const crypto = require('crypto')
+const upstreamErrorHelper = require('../utils/upstreamErrorHelper')
+const { createRequestDetailMeta } = require('../utils/requestDetailHelper')
 
 // 支持的模型列表 - 基于真实的 Azure OpenAI 模型
 const ALLOWED_MODELS = {
@@ -35,7 +37,7 @@ class AtomicUsageReporter {
     this.pendingReports = new Map()
   }
 
-  async reportOnce(requestId, usageData, apiKeyId, modelToRecord, accountId) {
+  async reportOnce(requestId, usageData, apiKeyId, modelToRecord, accountId, requestMeta = null) {
     if (this.reportedUsage.has(requestId)) {
       logger.debug(`Usage already reported for request: ${requestId}`)
       return false
@@ -51,7 +53,8 @@ class AtomicUsageReporter {
       usageData,
       apiKeyId,
       modelToRecord,
-      accountId
+      accountId,
+      requestMeta
     )
     this.pendingReports.set(requestId, reportPromise)
 
@@ -66,7 +69,14 @@ class AtomicUsageReporter {
     }
   }
 
-  async _performReport(requestId, usageData, apiKeyId, modelToRecord, accountId) {
+  async _performReport(
+    requestId,
+    usageData,
+    apiKeyId,
+    modelToRecord,
+    accountId,
+    requestMeta = null
+  ) {
     try {
       const inputTokens = usageData.prompt_tokens || usageData.input_tokens || 0
       const outputTokens = usageData.completion_tokens || usageData.output_tokens || 0
@@ -86,7 +96,10 @@ class AtomicUsageReporter {
         cacheCreateTokens,
         cacheReadTokens,
         modelToRecord,
-        accountId
+        accountId,
+        'azure-openai',
+        null,
+        requestMeta
       )
 
       // 同步更新 Azure 账户的 lastUsedAt 和累计使用量
@@ -162,6 +175,16 @@ router.post('/chat/completions', authenticateApiKey, async (req, res) => {
     let account = null
     if (req.apiKey?.azureOpenaiAccountId) {
       account = await azureOpenaiAccountService.getAccount(req.apiKey.azureOpenaiAccountId)
+      if (account) {
+        const isTempUnavailable = await upstreamErrorHelper.isTempUnavailable(
+          account.id,
+          'azure-openai'
+        )
+        if (isTempUnavailable) {
+          logger.warn(`⏱️ Bound Azure OpenAI account temporarily unavailable, falling back to pool`)
+          account = null
+        }
+      }
       if (!account) {
         logger.warn(`Bound Azure OpenAI account not found: ${req.apiKey.azureOpenaiAccountId}`)
       }
@@ -181,6 +204,24 @@ router.post('/chat/completions', authenticateApiKey, async (req, res) => {
       endpoint: 'chat/completions'
     })
 
+    // 检查上游响应状态码（仅对认证/限流/服务端错误暂停，不对 400/404 等客户端错误暂停）
+    const azureAutoProtectionDisabled =
+      account?.disableAutoProtection === true || account?.disableAutoProtection === 'true'
+    const shouldPause =
+      account?.id &&
+      !azureAutoProtectionDisabled &&
+      (response.status === 401 ||
+        response.status === 403 ||
+        response.status === 429 ||
+        response.status >= 500)
+    if (shouldPause) {
+      const customTtl =
+        response.status === 429 ? upstreamErrorHelper.parseRetryAfter(response.headers) : null
+      await upstreamErrorHelper
+        .markTempUnavailable(account.id, 'azure-openai', response.status, customTtl)
+        .catch(() => {})
+    }
+
     // 处理流式响应
     if (req.body.stream) {
       await azureOpenaiRelayService.handleStreamResponse(response, res, {
@@ -192,7 +233,12 @@ router.post('/chat/completions', authenticateApiKey, async (req, res) => {
               usageData,
               req.apiKey.id,
               modelToRecord,
-              account.id
+              account.id,
+              createRequestDetailMeta(req, {
+                requestBody: req.body,
+                stream: true,
+                statusCode: res.statusCode
+              })
             )
           }
         },
@@ -214,7 +260,12 @@ router.post('/chat/completions', authenticateApiKey, async (req, res) => {
           usageData,
           req.apiKey.id,
           modelToRecord,
-          account.id
+          account.id,
+          createRequestDetailMeta(req, {
+            requestBody: req.body,
+            stream: false,
+            statusCode: response.status
+          })
         )
       }
     }
@@ -255,6 +306,16 @@ router.post('/responses', authenticateApiKey, async (req, res) => {
     let account = null
     if (req.apiKey?.azureOpenaiAccountId) {
       account = await azureOpenaiAccountService.getAccount(req.apiKey.azureOpenaiAccountId)
+      if (account) {
+        const isTempUnavailable = await upstreamErrorHelper.isTempUnavailable(
+          account.id,
+          'azure-openai'
+        )
+        if (isTempUnavailable) {
+          logger.warn(`⏱️ Bound Azure OpenAI account temporarily unavailable, falling back to pool`)
+          account = null
+        }
+      }
       if (!account) {
         logger.warn(`Bound Azure OpenAI account not found: ${req.apiKey.azureOpenaiAccountId}`)
       }
@@ -274,6 +335,24 @@ router.post('/responses', authenticateApiKey, async (req, res) => {
       endpoint: 'responses'
     })
 
+    // 检查上游响应状态码（仅对认证/限流/服务端错误暂停，不对 400/404 等客户端错误暂停）
+    const azureAutoProtectionDisabled =
+      account?.disableAutoProtection === true || account?.disableAutoProtection === 'true'
+    const shouldPause =
+      account?.id &&
+      !azureAutoProtectionDisabled &&
+      (response.status === 401 ||
+        response.status === 403 ||
+        response.status === 429 ||
+        response.status >= 500)
+    if (shouldPause) {
+      const customTtl =
+        response.status === 429 ? upstreamErrorHelper.parseRetryAfter(response.headers) : null
+      await upstreamErrorHelper
+        .markTempUnavailable(account.id, 'azure-openai', response.status, customTtl)
+        .catch(() => {})
+    }
+
     // 处理流式响应
     if (req.body.stream) {
       await azureOpenaiRelayService.handleStreamResponse(response, res, {
@@ -285,7 +364,12 @@ router.post('/responses', authenticateApiKey, async (req, res) => {
               usageData,
               req.apiKey.id,
               modelToRecord,
-              account.id
+              account.id,
+              createRequestDetailMeta(req, {
+                requestBody: req.body,
+                stream: true,
+                statusCode: res.statusCode
+              })
             )
           }
         },
@@ -307,7 +391,12 @@ router.post('/responses', authenticateApiKey, async (req, res) => {
           usageData,
           req.apiKey.id,
           modelToRecord,
-          account.id
+          account.id,
+          createRequestDetailMeta(req, {
+            requestBody: req.body,
+            stream: false,
+            statusCode: response.status
+          })
         )
       }
     }
@@ -347,6 +436,16 @@ router.post('/embeddings', authenticateApiKey, async (req, res) => {
     let account = null
     if (req.apiKey?.azureOpenaiAccountId) {
       account = await azureOpenaiAccountService.getAccount(req.apiKey.azureOpenaiAccountId)
+      if (account) {
+        const isTempUnavailable = await upstreamErrorHelper.isTempUnavailable(
+          account.id,
+          'azure-openai'
+        )
+        if (isTempUnavailable) {
+          logger.warn(`⏱️ Bound Azure OpenAI account temporarily unavailable, falling back to pool`)
+          account = null
+        }
+      }
       if (!account) {
         logger.warn(`Bound Azure OpenAI account not found: ${req.apiKey.azureOpenaiAccountId}`)
       }
@@ -366,6 +465,24 @@ router.post('/embeddings', authenticateApiKey, async (req, res) => {
       endpoint: 'embeddings'
     })
 
+    // 检查上游响应状态码（仅对认证/限流/服务端错误暂停，不对 400/404 等客户端错误暂停）
+    const azureAutoProtectionDisabled =
+      account?.disableAutoProtection === true || account?.disableAutoProtection === 'true'
+    const shouldPause =
+      account?.id &&
+      !azureAutoProtectionDisabled &&
+      (response.status === 401 ||
+        response.status === 403 ||
+        response.status === 429 ||
+        response.status >= 500)
+    if (shouldPause) {
+      const customTtl =
+        response.status === 429 ? upstreamErrorHelper.parseRetryAfter(response.headers) : null
+      await upstreamErrorHelper
+        .markTempUnavailable(account.id, 'azure-openai', response.status, customTtl)
+        .catch(() => {})
+    }
+
     // 处理响应
     const { usageData, actualModel } = azureOpenaiRelayService.handleNonStreamResponse(
       response,
@@ -374,7 +491,18 @@ router.post('/embeddings', authenticateApiKey, async (req, res) => {
 
     if (usageData) {
       const modelToRecord = actualModel || req.body.model || 'unknown'
-      await usageReporter.reportOnce(requestId, usageData, req.apiKey.id, modelToRecord, account.id)
+      await usageReporter.reportOnce(
+        requestId,
+        usageData,
+        req.apiKey.id,
+        modelToRecord,
+        account.id,
+        createRequestDetailMeta(req, {
+          requestBody: req.body,
+          stream: false,
+          statusCode: response.status
+        })
+      )
     }
   } catch (error) {
     logger.error(`Azure OpenAI embeddings request failed ${requestId}:`, error)

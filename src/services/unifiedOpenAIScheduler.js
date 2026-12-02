@@ -1,3 +1,4 @@
+const { isTempUnavailable } = require('../utils/upstreamErrorHelper')
 const openaiAccountService = require('./openaiAccountService')
 const openaiResponsesAccountService = require('./openaiResponsesAccountService')
 const accountGroupService = require('./accountGroupService')
@@ -233,6 +234,11 @@ class UnifiedOpenAIScheduler {
         const isActiveBoundAccount = this._canParticipateInScheduling(boundAccount)
 
         if (isActiveBoundAccount) {
+          if (await isTempUnavailable(boundAccount.id, accountType)) {
+            const error = new Error('Dedicated OpenAI account is temporarily unavailable')
+            error.statusCode = 503
+            throw error
+          }
           if (accountType === 'openai') {
             const readiness = await this._ensureAccountReadyForScheduling(
               boundAccount,
@@ -446,6 +452,9 @@ class UnifiedOpenAIScheduler {
         (account.accountType === 'shared' || !account.accountType) // 兼容旧数据
       ) {
         const accountId = account.id || account.accountId
+        if (await isTempUnavailable(accountId, 'openai')) {
+          continue
+        }
 
         const readiness = await this._ensureAccountReadyForScheduling(account, accountId, {
           sanitized: true
@@ -511,6 +520,9 @@ class UnifiedOpenAIScheduler {
     // 获取所有 OpenAI-Responses 账户（共享池）
     const openaiResponsesAccounts = await openaiResponsesAccountService.getAllAccounts()
     for (const account of openaiResponsesAccounts) {
+      if (await isTempUnavailable(account.id, 'openai-responses')) {
+        continue
+      }
       if (
         this._canParticipateInScheduling(account) &&
         account.status !== 'rateLimited' &&
@@ -569,6 +581,9 @@ class UnifiedOpenAIScheduler {
   // 🔍 检查账户是否可用
   async _isAccountAvailable(accountId, accountType) {
     try {
+      if (await isTempUnavailable(accountId, accountType)) {
+        return false
+      }
       if (accountType === 'openai') {
         const account = await openaiAccountService.getAccount(accountId)
         if (!this._canParticipateInScheduling(account)) {
@@ -941,7 +956,10 @@ class UnifiedOpenAIScheduler {
           accountType = 'openai-responses'
         }
 
-        if (this._canParticipateInScheduling(account)) {
+        if (
+          this._canParticipateInScheduling(account) &&
+          !(await isTempUnavailable(account.id, accountType))
+        ) {
           const readiness = await this._ensureAccountReadyForScheduling(account, account.id, {
             sanitized: false
           })

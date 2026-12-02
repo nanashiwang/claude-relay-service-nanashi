@@ -38,9 +38,7 @@ function isModelSupportedForCodexAutoReview(supportedModels, requestedModel) {
       .filter(Boolean)
   )
 
-  return getCodexAutoReviewModelCandidates(requestedModel).some((model) =>
-    supportedSet.has(model)
-  )
+  return getCodexAutoReviewModelCandidates(requestedModel).some((model) => supportedSet.has(model))
 }
 
 function isCodexClientUserAgent(userAgent) {

@@ -1,3 +1,4 @@
+const { createRequestDetailMeta } = require('../utils/requestDetailHelper')
 const axios = require('axios')
 const crypto = require('crypto')
 const { Readable } = require('stream')
@@ -248,6 +249,7 @@ async function applyRateLimitTracking(req, usageSummary, model, context = '') {
 }
 
 async function recordUsageFromUsageData({
+  accountType,
   apiKeyData,
   accountId,
   usageData,
@@ -287,7 +289,10 @@ async function recordUsageFromUsageData({
     cacheCreateTokens,
     cacheReadTokens,
     modelToRecord,
-    accountId
+    accountId,
+    accountType,
+    null,
+    createRequestDetailMeta(req, { statusCode: 200 })
   )
 
   await applyRateLimitTracking(
@@ -468,7 +473,7 @@ function extractCodexImageNoOutputHint(eventData) {
     return eventData.error.message
   }
 
-  const response = eventData.response
+  const { response } = eventData
   if (response && typeof response === 'object') {
     if (response.error?.message) {
       return response.error.message
@@ -1129,6 +1134,7 @@ class OpenAIImagesRelayService {
     const responseData = response.data
     if (responseData?.usage) {
       await recordUsageFromUsageData({
+        accountType: context.accountType,
         apiKeyData: context.apiKeyData,
         accountId: context.account.id,
         usageData: responseData.usage,
@@ -1280,6 +1286,7 @@ class OpenAIImagesRelayService {
       if (usageData) {
         try {
           await recordUsageFromUsageData({
+            accountType: context.accountType,
             apiKeyData: context.apiKeyData,
             accountId: context.accountId,
             usageData,
@@ -1488,6 +1495,7 @@ class OpenAIImagesRelayService {
   async _recordCodexImageUsage(req, context, completed, usageContext) {
     if (completed.usage) {
       await recordUsageFromUsageData({
+        accountType: context.accountType,
         apiKeyData: context.apiKeyData,
         accountId: context.accountId,
         usageData: completed.usage,

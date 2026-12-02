@@ -7,6 +7,7 @@ const { fromEnv } = require('@aws-sdk/credential-providers')
 const logger = require('../utils/logger')
 const config = require('../../config/config')
 const userMessageQueueService = require('./userMessageQueueService')
+const upstreamErrorHelper = require('../utils/upstreamErrorHelper')
 
 class BedrockRelayService {
   constructor() {
@@ -19,10 +20,8 @@ class BedrockRelayService {
     this.defaultSmallModel =
       process.env.ANTHROPIC_SMALL_FAST_MODEL || 'us.anthropic.claude-3-5-haiku-20241022-v1:0'
 
-    // Token配置
-    this.maxOutputTokens = parseInt(process.env.CLAUDE_CODE_MAX_OUTPUT_TOKENS) || 4096
-    this.maxThinkingTokens = parseInt(process.env.MAX_THINKING_TOKENS) || 1024
-    this.enablePromptCaching = process.env.DISABLE_PROMPT_CACHING !== '1'
+    // Token配置 — 仅作为客户端未指定 max_tokens 时的回退默认值，不用于截断
+    this.maxOutputTokens = parseInt(process.env.BEDROCK_MAX_OUTPUT_TOKENS) || 128000
 
     // 创建Bedrock客户端
     this.clients = new Map() // 缓存不同区域的客户端
@@ -38,7 +37,11 @@ class BedrockRelayService {
     }
 
     const clientConfig = {
-      region: targetRegion
+      region: targetRegion,
+      requestHandler: {
+        requestTimeout: config.requestTimeout || 600000, // 与其他 relay 服务保持一致
+        connectionTimeout: 10000
+      }
     }
 
     // 如果账户配置了特定的AWS凭证，使用它们
@@ -48,18 +51,51 @@ class BedrockRelayService {
         secretAccessKey: bedrockAccount.awsCredentials.secretAccessKey,
         sessionToken: bedrockAccount.awsCredentials.sessionToken
       }
+    } else if (bedrockAccount?.bearerToken) {
+      // Bedrock API Key (ABSK) 模式：需要通过 middleware 注入 Bearer Token，
+      // 因为 BedrockRuntimeClient 默认使用 SigV4 签名，不支持 token 配置
+      // 使用占位凭证防止 "Could not load credentials" 错误
+      // SigV4 签名会生成 Authorization header，但随后被 middleware 替换为 Bearer Token
+      clientConfig.credentials = {
+        accessKeyId: 'BEDROCK_API_KEY_PLACEHOLDER',
+        secretAccessKey: 'BEDROCK_API_KEY_PLACEHOLDER'
+      }
+      logger.debug(`🔑 使用 Bearer Token 认证 - 账户: ${bedrockAccount.name || 'unknown'}`)
     } else {
       // 检查是否有环境变量凭证
       if (process.env.AWS_ACCESS_KEY_ID && process.env.AWS_SECRET_ACCESS_KEY) {
         clientConfig.credentials = fromEnv()
       } else {
         throw new Error(
-          'AWS凭证未配置。请在Bedrock账户中配置AWS访问密钥，或设置环境变量AWS_ACCESS_KEY_ID和AWS_SECRET_ACCESS_KEY'
+          'AWS凭证未配置。请在Bedrock账户中配置AWS访问密钥或Bearer Token，或设置环境变量AWS_ACCESS_KEY_ID、AWS_SECRET_ACCESS_KEY 或 AWS_BEARER_TOKEN_BEDROCK'
         )
       }
     }
 
     const client = new BedrockRuntimeClient(clientConfig)
+
+    // Bedrock API Key (ABSK) 模式：注入 Bearer Token 到 Authorization header
+    if (bedrockAccount?.bearerToken) {
+      const { bearerToken } = bedrockAccount
+      client.middlewareStack.add(
+        (next) => async (args) => {
+          // 清除 SigV4 签名产生的所有 authorization header（大小写均删除）
+          for (const key of Object.keys(args.request.headers)) {
+            if (key.toLowerCase() === 'authorization') {
+              delete args.request.headers[key]
+            }
+          }
+          args.request.headers['Authorization'] = `Bearer ${bearerToken}`
+          delete args.request.headers['x-amz-date']
+          delete args.request.headers['x-amz-security-token']
+          delete args.request.headers['x-amz-content-sha256']
+          return next(args)
+        },
+        { step: 'finalizeRequest', name: 'bedrockBearerTokenAuth', override: true, priority: 'low' }
+      )
+      logger.debug(`🔑 Bearer Token middleware 已注入 - 账户: ${bedrockAccount.name || 'unknown'}`)
+    }
+
     this.clients.set(clientKey, client)
 
     logger.debug(
@@ -184,7 +220,7 @@ class BedrockRelayService {
       }
     } catch (error) {
       logger.error('❌ Bedrock非流式请求失败:', error)
-      throw this._handleBedrockError(error)
+      throw this._handleBedrockError(error, accountId, bedrockAccount)
     } finally {
       // 📬 释放用户消息队列锁（兜底，正常情况下已在请求发送后提前释放）
       if (queueLockAcquired && queueRequestId && accountId) {
@@ -204,10 +240,11 @@ class BedrockRelayService {
   }
 
   // 处理流式请求
-  async handleStreamRequest(requestBody, bedrockAccount = null, res) {
+  async handleStreamRequest(requestBody, bedrockAccount = null, res, req = null) {
     const accountId = bedrockAccount?.id
     let queueLockAcquired = false
     let queueRequestId = null
+    let abortController = null
 
     try {
       // 📬 用户消息队列处理
@@ -289,8 +326,19 @@ class BedrockRelayService {
 
       logger.debug(`🌊 Bedrock流式请求 - 模型: ${modelId}, 区域: ${region}`)
 
+      // 创建 AbortController 用于客户端断开时取消上游请求
+      abortController = new AbortController()
+      if (req) {
+        req.on('close', () => {
+          if (abortController && !abortController.signal.aborted) {
+            logger.info(`🔌 客户端断开，取消 Bedrock 上游请求 - 账户: ${accountId}`)
+            abortController.abort()
+          }
+        })
+      }
+
       const startTime = Date.now()
-      const response = await client.send(command)
+      const response = await client.send(command, { abortSignal: abortController.signal })
 
       // 📬 请求已发送成功，立即释放队列锁（无需等待响应处理完成）
       // 因为限流基于请求发送时刻计算（RPM），不是请求完成时刻
@@ -326,25 +374,34 @@ class BedrockRelayService {
       })
 
       let totalUsage = null
-      let isFirstChunk = true
 
       // 处理流式响应
+      // Bedrock InvokeModelWithResponseStream 返回的 JSON 事件结构与 Claude API 完全一致，
+      // 直接透传即可，无需重新构造。避免丢失字段或与新版本 API 不兼容。
       for await (const chunk of response.body) {
+        // 客户端已断开，停止处理
+        if (abortController.signal.aborted) {
+          logger.debug(`🔌 Bedrock 流处理中止 - 客户端已断开`)
+          break
+        }
+
         if (chunk.chunk) {
           const chunkData = JSON.parse(new TextDecoder().decode(chunk.chunk.bytes))
-          const claudeEvent = this._convertBedrockStreamToClaudeFormat(chunkData, isFirstChunk)
 
-          if (claudeEvent) {
-            // 发送SSE事件
-            res.write(`event: ${claudeEvent.type}\n`)
-            res.write(`data: ${JSON.stringify(claudeEvent.data)}\n\n`)
-
-            // Claude 规范把 usage 放在 message_delta 中，message_stop 只保留结束标记。
-            if (claudeEvent.type === 'message_delta' && claudeEvent.data.usage) {
-              totalUsage = claudeEvent.data.usage
+          // 透传 Bedrock 事件到客户端（格式与 Claude SSE 一致）
+          // 修正 message_start 中的模型名：Bedrock 格式 → 标准 Claude 格式
+          // 客户端依赖标准模型名判定上下文窗口，否则可能过早触发 "Context limit reached"
+          if (chunkData.type) {
+            if (chunkData.type === 'message_start' && chunkData.message?.model) {
+              chunkData.message.model = this._mapFromBedrockModel(chunkData.message.model)
             }
+            res.write(`event: ${chunkData.type}\n`)
+            res.write(`data: ${JSON.stringify(chunkData)}\n\n`)
+          }
 
-            isFirstChunk = false
+          // 提取使用统计 (usage is reported in message_delta per Claude API spec)
+          if (chunkData.type === 'message_delta' && chunkData.usage) {
+            totalUsage = chunkData.usage
           }
         }
       }
@@ -364,18 +421,38 @@ class BedrockRelayService {
         duration
       }
     } catch (error) {
-      logger.error('❌ Bedrock流式请求失败:', error)
-
-      // 发送错误事件
-      if (!res.headersSent) {
-        res.writeHead(500, { 'Content-Type': 'application/json' })
+      // 客户端主动断开，不算错误
+      if (abortController?.signal?.aborted) {
+        logger.info(`🔌 Bedrock 流请求因客户端断开而中止 - 账户: ${accountId}`)
+        if (!res.writableEnded) {
+          res.end()
+        }
+        return { success: false, aborted: true }
       }
 
-      res.write('event: error\n')
-      res.write(`data: ${JSON.stringify({ error: this._handleBedrockError(error).message })}\n\n`)
-      res.end()
+      logger.error('❌ Bedrock流式请求失败:', error)
 
-      throw this._handleBedrockError(error)
+      const bedrockError = this._handleBedrockError(error, accountId, bedrockAccount)
+      const statusCode = this._getErrorStatusCode(error)
+
+      // 发送错误事件并关闭连接
+      try {
+        if (!res.headersSent) {
+          res.writeHead(statusCode, { 'Content-Type': 'text/event-stream' })
+        }
+        if (!res.writableEnded) {
+          res.write('event: error\n')
+          res.write(`data: ${JSON.stringify({ error: bedrockError.message })}\n\n`)
+          res.end()
+        }
+      } catch (writeError) {
+        logger.error('❌ Failed to write error response:', writeError.message)
+        if (!res.writableEnded) {
+          res.end()
+        }
+      }
+
+      throw bedrockError
     } finally {
       // 📬 释放用户消息队列锁（兜底，正常情况下已在请求发送后提前释放）
       if (queueLockAcquired && queueRequestId && accountId) {
@@ -427,10 +504,36 @@ class BedrockRelayService {
     return bedrockModel
   }
 
+  // 将Bedrock模型名反向映射为标准Claude格式
+  // 客户端（如 Claude Code）依赖标准模型名来判定上下文窗口大小，
+  // 若收到 Bedrock 格式名称则可能使用保守默认值，导致过早触发 "Context limit reached"。
+
   // 将标准Claude模型名映射为Bedrock格式
   _mapToBedrockModel(modelName) {
+    // Strip [1m] suffix (long context variant) — Bedrock uses the same model ID
+    // but supports 1M context natively for models that have it
+    const cleanModelName = modelName.replace(/\[1m\]$/, '')
+
     // 标准Claude模型名到Bedrock模型名的映射表
     const modelMapping = {
+      // Claude Opus 4.6
+      'claude-opus-4-6': 'global.anthropic.claude-opus-4-6-v1',
+
+      // Claude Sonnet 4.6 — Bedrock 暂未上线，回退到 Sonnet 4.5
+      'claude-sonnet-4-6': 'us.anthropic.claude-sonnet-4-5-20250929-v1:0',
+
+      // Claude 4.5 Opus
+      'claude-opus-4-5': 'us.anthropic.claude-opus-4-5-20251101-v1:0',
+      'claude-opus-4-5-20251101': 'us.anthropic.claude-opus-4-5-20251101-v1:0',
+
+      // Claude 4.5 Sonnet
+      'claude-sonnet-4-5': 'us.anthropic.claude-sonnet-4-5-20250929-v1:0',
+      'claude-sonnet-4-5-20250929': 'us.anthropic.claude-sonnet-4-5-20250929-v1:0',
+
+      // Claude 4.5 Haiku
+      'claude-haiku-4-5': 'us.anthropic.claude-haiku-4-5-20251001-v1:0',
+      'claude-haiku-4-5-20251001': 'us.anthropic.claude-haiku-4-5-20251001-v1:0',
+
       // Claude Sonnet 4
       'claude-sonnet-4': 'us.anthropic.claude-sonnet-4-20250514-v1:0',
       'claude-sonnet-4-20250514': 'us.anthropic.claude-sonnet-4-20250514-v1:0',
@@ -439,6 +542,8 @@ class BedrockRelayService {
       'claude-opus-4': 'us.anthropic.claude-opus-4-1-20250805-v1:0',
       'claude-opus-4-1': 'us.anthropic.claude-opus-4-1-20250805-v1:0',
       'claude-opus-4-1-20250805': 'us.anthropic.claude-opus-4-1-20250805-v1:0',
+      // Claude Opus 4
+      'claude-opus-4-20250514': 'us.anthropic.claude-opus-4-20250514-v1:0',
 
       // Claude 3.7 Sonnet
       'claude-3-7-sonnet': 'us.anthropic.claude-3-7-sonnet-20250219-v1:0',
@@ -458,26 +563,30 @@ class BedrockRelayService {
 
       // Claude 3 Haiku
       'claude-3-haiku': 'us.anthropic.claude-3-haiku-20240307-v1:0',
-      'claude-3-haiku-20240307': 'us.anthropic.claude-3-haiku-20240307-v1:0'
+      'claude-3-haiku-20240307': 'us.anthropic.claude-3-haiku-20240307-v1:0',
+
+      // Claude 3 Opus
+      'claude-3-opus': 'us.anthropic.claude-3-opus-20240229-v1:0',
+      'claude-3-opus-20240229': 'us.anthropic.claude-3-opus-20240229-v1:0'
     }
 
     // 如果已经是Bedrock格式，直接返回
     // Bedrock模型格式：{region}.anthropic.{model-name} 或 anthropic.{model-name}
-    if (modelName.includes('.anthropic.') || modelName.startsWith('anthropic.')) {
-      return modelName
+    if (cleanModelName.includes('.anthropic.') || cleanModelName.startsWith('anthropic.')) {
+      return cleanModelName
     }
 
     // 查找映射
-    const mappedModel = modelMapping[modelName]
+    const mappedModel = modelMapping[cleanModelName]
     if (mappedModel) {
       return mappedModel
     }
 
     // 如果没有找到映射，返回原始模型名（可能会导致错误，但保持向后兼容）
-    logger.warn(`⚠️ 未找到模型映射: ${modelName}，使用原始模型名`, {
+    logger.warn(`⚠️ 未找到模型映射: ${cleanModelName}，使用原始模型名`, {
       metadata: { originalModel: modelName }
     })
-    return modelName
+    return cleanModelName
   }
 
   _mapFromBedrockModel(modelName) {
@@ -520,6 +629,35 @@ class BedrockRelayService {
     }
 
     return this.defaultRegion
+  }
+
+  // Sanitize cache_control fields for Bedrock compatibility.
+  // Bedrock only supports { type: "ephemeral" } — extra fields like "scope"
+  // (added in Claude Code v2.1.38+) cause ValidationException.
+  _sanitizeCacheControl(obj) {
+    if (obj === null || obj === undefined || typeof obj !== 'object') {
+      return obj
+    }
+
+    if (Array.isArray(obj)) {
+      obj.forEach((item) => this._sanitizeCacheControl(item))
+      return obj
+    }
+
+    if (obj.cache_control && typeof obj.cache_control === 'object') {
+      // Keep only the "type" field that Bedrock accepts
+      obj.cache_control = { type: obj.cache_control.type || 'ephemeral' }
+    }
+
+    // Recurse into known nested structures (messages[].content, tool input_schema, etc.)
+    for (const key of Object.keys(obj)) {
+      const val = obj[key]
+      if (val && typeof val === 'object') {
+        this._sanitizeCacheControl(val)
+      }
+    }
+
+    return obj
   }
 
   // 转换Claude格式请求到Bedrock格式
@@ -588,17 +726,38 @@ class BedrockRelayService {
       bedrockPayload.tool_choice = requestBody.tool_choice
     }
 
+    // Extended thinking 支持
+    // Bedrock 只支持 "enabled" / "disabled"，不支持 "adaptive"
+    // adaptive 模式不要求 budget_tokens，但 Bedrock enabled 必须有
+    if (requestBody.thinking) {
+      bedrockPayload.thinking = { ...requestBody.thinking }
+      if (bedrockPayload.thinking.type === 'adaptive') {
+        bedrockPayload.thinking.type = 'enabled'
+        if (!bedrockPayload.thinking.budget_tokens) {
+          bedrockPayload.thinking.budget_tokens = maxTokens - 1
+        }
+      }
+    }
+
+    // metadata 透传
+    if (requestBody.metadata) {
+      bedrockPayload.metadata = requestBody.metadata
+    }
+
+    // Sanitize cache_control for Bedrock compatibility (strip unsupported fields like "scope")
+    this._sanitizeCacheControl(bedrockPayload)
+
     return bedrockPayload
   }
 
   // 转换Bedrock响应到Claude格式
   _convertFromBedrockFormat(bedrockResponse) {
     return {
-      id: `msg_${Date.now()}_bedrock`,
+      id: bedrockResponse.id || `msg_${Date.now()}_bedrock`,
       type: 'message',
-      role: 'assistant',
+      role: bedrockResponse.role || 'assistant',
       content: bedrockResponse.content || [],
-      model: this._mapFromBedrockModel(bedrockResponse.model || this.defaultModel),
+      model: this._mapFromBedrockModel(bedrockResponse.model) || this.defaultModel,
       stop_reason: bedrockResponse.stop_reason || 'end_turn',
       stop_sequence: bedrockResponse.stop_sequence || null,
       usage: bedrockResponse.usage || {
@@ -608,63 +767,47 @@ class BedrockRelayService {
     }
   }
 
-  // 转换Bedrock流事件到Claude SSE格式
-  _convertBedrockStreamToClaudeFormat(bedrockChunk) {
-    if (bedrockChunk.type === 'message_start') {
-      return {
-        type: 'message_start',
-        data: {
-          type: 'message_start',
-          message: {
-            id: `msg_${Date.now()}_bedrock`,
-            type: 'message',
-            role: 'assistant',
-            content: [],
-            model: this._mapFromBedrockModel(bedrockChunk.message?.model || this.defaultModel),
-            stop_reason: null,
-            stop_sequence: null,
-            usage: bedrockChunk.message?.usage || { input_tokens: 0, output_tokens: 0 }
-          }
-        }
-      }
+  // 从 Bedrock 错误中提取 HTTP 状态码
+  _getErrorStatusCode(error) {
+    // AWS SDK v3 错误的 $metadata 包含 httpStatusCode
+    if (error.$metadata?.httpStatusCode) {
+      return error.$metadata.httpStatusCode
     }
 
-    if (bedrockChunk.type === 'content_block_delta') {
-      return {
-        type: 'content_block_delta',
-        data: {
-          type: 'content_block_delta',
-          index: bedrockChunk.index || 0,
-          delta: bedrockChunk.delta || {}
-        }
-      }
+    // 根据错误类型映射状态码
+    const errorStatusMap = {
+      ThrottlingException: 429,
+      AccessDeniedException: 403,
+      ValidationException: 400,
+      ModelNotReadyException: 503,
+      ServiceUnavailableException: 503,
+      InternalServerException: 500,
+      ModelTimeoutException: 408
     }
 
-    if (bedrockChunk.type === 'message_delta') {
-      return {
-        type: 'message_delta',
-        data: {
-          type: 'message_delta',
-          delta: bedrockChunk.delta || {},
-          usage: bedrockChunk.usage || {}
-        }
-      }
-    }
-
-    if (bedrockChunk.type === 'message_stop') {
-      return {
-        type: 'message_stop',
-        data: {
-          type: 'message_stop'
-        }
-      }
-    }
-
-    return null
+    return errorStatusMap[error.name] || 500
   }
 
   // 处理Bedrock错误
-  _handleBedrockError(error) {
+  _handleBedrockError(error, accountId = null, bedrockAccount = null) {
+    const autoProtectionDisabled =
+      bedrockAccount?.disableAutoProtection === true ||
+      bedrockAccount?.disableAutoProtection === 'true'
+    if (accountId && !autoProtectionDisabled) {
+      if (error.name === 'ThrottlingException') {
+        upstreamErrorHelper.markTempUnavailable(accountId, 'bedrock', 429).catch(() => {})
+      } else if (error.name === 'AccessDeniedException') {
+        upstreamErrorHelper.markTempUnavailable(accountId, 'bedrock', 403).catch(() => {})
+      } else if (
+        error.name === 'ServiceUnavailableException' ||
+        error.name === 'InternalServerException'
+      ) {
+        upstreamErrorHelper.markTempUnavailable(accountId, 'bedrock', 500).catch(() => {})
+      } else if (error.name === 'ModelNotReadyException') {
+        upstreamErrorHelper.markTempUnavailable(accountId, 'bedrock', 503).catch(() => {})
+      }
+    }
+
     const errorMessage = error.message || 'Unknown Bedrock error'
 
     if (error.name === 'ValidationException') {

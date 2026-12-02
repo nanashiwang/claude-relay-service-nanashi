@@ -19,11 +19,11 @@
           </label>
           <input
             v-model="targetApiKey"
+            autocomplete="off"
             class="merge-input w-full"
             :disabled="loading"
             placeholder="请输入旧密钥 (cr_...)"
             type="password"
-            autocomplete="off"
           />
         </div>
         <div>
@@ -33,11 +33,11 @@
           </label>
           <input
             v-model="sourceApiKey"
+            autocomplete="off"
             class="merge-input w-full"
             :disabled="loading"
             placeholder="请输入新密钥 (cr_...)"
             type="password"
-            autocomplete="off"
           />
         </div>
       </div>
@@ -52,9 +52,7 @@
           <i v-else class="fas fa-link" />
           {{ loading ? '融合中...' : '开始融合' }}
         </button>
-        <button class="merge-clear" :disabled="loading" @click="clearAll">
-          清空输入
-        </button>
+        <button class="merge-clear" :disabled="loading" @click="clearAll">清空输入</button>
       </div>
 
       <div class="merge-notice mt-4">
@@ -217,9 +215,7 @@ const mergedItems = computed(() => {
     }))
 })
 
-const successTitle = computed(() =>
-  result.value?.action === 'replace' ? '替换成功' : '融合成功'
-)
+const successTitle = computed(() => (result.value?.action === 'replace' ? '替换成功' : '融合成功'))
 
 const successSummary = computed(() =>
   result.value?.action === 'replace'

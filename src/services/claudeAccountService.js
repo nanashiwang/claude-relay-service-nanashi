@@ -6,6 +6,7 @@ const redis = require('../models/redis')
 const config = require('../../config/config')
 const logger = require('../utils/logger')
 const { maskToken } = require('../utils/tokenMask')
+const upstreamErrorHelper = require('../utils/upstreamErrorHelper')
 const {
   logRefreshStart,
   logRefreshSuccess,
@@ -21,6 +22,11 @@ const {
   getRateLimitModelFamily,
   RATE_LIMITED_MODEL_FAMILIES
 } = require('../utils/modelHelper')
+const {
+  parseBooleanLike,
+  normalizeOptionalNonNegativeInteger,
+  normalizeTempUnavailablePolicyInput
+} = require('../utils/tempUnavailablePolicy')
 
 /**
  * Check if account is Pro (not Max)
@@ -87,22 +93,28 @@ class ClaudeAccountService {
   }
 
   _getClaudeRateLimitBuckets(accountData = {}) {
-    const rawBuckets = accountData.claudeRateLimitBuckets
-    if (!rawBuckets) {
-      return {}
-    }
-
-    if (typeof rawBuckets === 'object') {
-      return { ...rawBuckets }
-    }
-
+    const raw = accountData.claudeRateLimitBuckets
+    let buckets = {}
     try {
-      const parsed = JSON.parse(rawBuckets)
-      return parsed && typeof parsed === 'object' ? parsed : {}
+      const parsed = typeof raw === 'string' ? JSON.parse(raw) : raw
+      if (parsed && typeof parsed === 'object') {
+        buckets = { ...parsed }
+      }
     } catch (error) {
-      logger.warn('⚠️ Failed to parse Claude rate limit buckets:', error.message)
-      return {}
+      logger.warn('Failed to parse Claude model rate limits', error.message)
     }
+    for (const family of RATE_LIMITED_MODEL_FAMILIES) {
+      const { atField, endField } = this._modelRateLimitFields(family)
+      const bucket = `weekly_${family}`
+      if (!buckets[bucket] && accountData[endField]) {
+        buckets[bucket] = {
+          bucket,
+          resetAt: accountData[endField],
+          rateLimitedAt: accountData[atField]
+        }
+      }
+    }
+    return buckets
   }
 
   _getRateLimitBucketForModel(model) {
@@ -500,9 +512,10 @@ class ClaudeAccountService {
 
     accountData.claudeRateLimitBuckets = JSON.stringify(buckets)
 
-    if (bucket === 'weekly_opus') {
-      accountData.opusRateLimitedAt = buckets[bucket].rateLimitedAt
-      accountData.opusRateLimitEndAt = resetAt
+    const family = RATE_LIMITED_MODEL_FAMILIES.find((name) => bucket === `weekly_${name}`)
+    if (family) {
+      accountData[`${family}RateLimitedAt`] = buckets[bucket].rateLimitedAt
+      accountData[`${family}RateLimitEndAt`] = resetAt
     }
 
     return accountData
@@ -574,10 +587,20 @@ class ClaudeAccountService {
       extInfo = null, // 额外扩展信息
       maxConcurrency = 0, // 账户级用户消息串行队列：0=使用全局配置，>0=强制启用串行
       interceptWarmup = false, // 拦截预热请求（标题生成、Warmup等）
-      rateLimitDuration = 5 // 429 自动限流冷却时间，0=关闭自动限流
+      rateLimitDuration = 5, // 429 自动限流冷却时间，0=关闭自动限流,
+      disableTempUnavailable = false, // 是否禁用账号级临时冷却（temp_unavailable）
+      tempUnavailable503TtlSeconds = null, // 账号级 503 冷却秒数（null 跟随全局）
+      tempUnavailable5xxTtlSeconds = null // 账号级 5xx 冷却秒数（null 跟随全局）
     } = options
 
     const accountId = uuidv4()
+    const normalizedTempUnavailablePolicy = normalizeTempUnavailablePolicyInput({
+      disableTempUnavailable,
+      tempUnavailable503TtlSeconds,
+      tempUnavailable5xxTtlSeconds
+    })
+    const normalized503Ttl = normalizedTempUnavailablePolicy.tempUnavailable503TtlSeconds
+    const normalized5xxTtl = normalizedTempUnavailablePolicy.tempUnavailable5xxTtlSeconds
 
     let accountData
     const normalizedExtInfo = this._normalizeExtInfo(extInfo, claudeAiOauth)
@@ -625,7 +648,11 @@ class ClaudeAccountService {
         // 拦截预热请求
         interceptWarmup: interceptWarmup.toString(),
         // 429 自动限流冷却时间
-        rateLimitDuration: Math.max(parseInt(rateLimitDuration, 10) || 0, 0).toString()
+        rateLimitDuration: Math.max(parseInt(rateLimitDuration, 10) || 0, 0).toString(),
+        // 账号级临时冷却覆盖（空字符串表示跟随全局配置）
+        disableTempUnavailable: normalizedTempUnavailablePolicy.disableTempUnavailable.toString(),
+        tempUnavailable503TtlSeconds: normalized503Ttl !== null ? normalized503Ttl.toString() : '',
+        tempUnavailable5xxTtlSeconds: normalized5xxTtl !== null ? normalized5xxTtl.toString() : ''
       }
     } else {
       // 兼容旧格式
@@ -663,7 +690,11 @@ class ClaudeAccountService {
         // 拦截预热请求
         interceptWarmup: interceptWarmup.toString(),
         // 429 自动限流冷却时间
-        rateLimitDuration: Math.max(parseInt(rateLimitDuration, 10) || 0, 0).toString()
+        rateLimitDuration: Math.max(parseInt(rateLimitDuration, 10) || 0, 0).toString(),
+        // 账号级临时冷却覆盖（空字符串表示跟随全局配置）
+        disableTempUnavailable: normalizedTempUnavailablePolicy.disableTempUnavailable.toString(),
+        tempUnavailable503TtlSeconds: normalized503Ttl !== null ? normalized503Ttl.toString() : '',
+        tempUnavailable5xxTtlSeconds: normalized5xxTtl !== null ? normalized5xxTtl.toString() : ''
       }
     }
 
@@ -713,7 +744,10 @@ class ClaudeAccountService {
       unifiedClientId,
       extInfo: normalizedExtInfo,
       interceptWarmup,
-      rateLimitDuration: Math.max(parseInt(rateLimitDuration, 10) || 0, 0)
+      rateLimitDuration: Math.max(parseInt(rateLimitDuration, 10) || 0, 0),
+      disableTempUnavailable: normalizedTempUnavailablePolicy.disableTempUnavailable,
+      tempUnavailable503TtlSeconds: normalized503Ttl,
+      tempUnavailable5xxTtlSeconds: normalized5xxTtl
     }
   }
 
@@ -1041,6 +1075,17 @@ class ClaudeAccountService {
           const isOAuth = scopes.includes('user:profile') && scopes.includes('user:inference')
           const authType = isOAuth ? 'oauth' : 'setup-token'
           const parsedExtInfo = this._safeParseJson(account.extInfo)
+          const parsedProxy = this._safeParseAccountFieldJson(account.proxy, 'proxy', account.id)
+          const parsedSubscriptionInfo = this._safeParseAccountFieldJson(
+            account.subscriptionInfo,
+            'subscriptionInfo',
+            account.id
+          )
+          const normalizedTempUnavailablePolicy = normalizeTempUnavailablePolicyInput({
+            disableTempUnavailable: account.disableTempUnavailable,
+            tempUnavailable503TtlSeconds: account.tempUnavailable503TtlSeconds,
+            tempUnavailable5xxTtlSeconds: account.tempUnavailable5xxTtlSeconds
+          })
 
           return {
             id: account.id,
@@ -1048,7 +1093,7 @@ class ClaudeAccountService {
             description: account.description,
             email: account.email ? this._maskEmail(this._decryptSensitiveData(account.email)) : '',
             isActive: account.isActive === 'true',
-            proxy: account.proxy ? JSON.parse(account.proxy) : null,
+            proxy: parsedProxy,
             status: account.status,
             errorMessage: account.errorMessage,
             accountType: account.accountType || 'shared', // 兼容旧数据，默认为共享
@@ -1069,9 +1114,7 @@ class ClaudeAccountService {
             // 添加 refreshToken 是否存在的标记（不返回实际值）
             hasRefreshToken: !!account.refreshToken,
             // 添加套餐信息（如果存在）
-            subscriptionInfo: account.subscriptionInfo
-              ? JSON.parse(account.subscriptionInfo)
-              : null,
+            subscriptionInfo: parsedSubscriptionInfo,
             // 添加限流状态信息
             rateLimitStatus: rateLimitInfo
               ? {
@@ -1082,6 +1125,7 @@ class ClaudeAccountService {
                 }
               : null,
             operationalStatus,
+            modelRateLimitStatus: this._buildModelRateLimitStatus(account),
             // 添加会话窗口信息
             sessionWindow: sessionWindowInfo || {
               hasActiveWindow: false,
@@ -1114,7 +1158,13 @@ class ClaudeAccountService {
             // 拦截预热请求
             interceptWarmup: account.interceptWarmup === 'true',
             // 429 自动限流冷却时间，兼容旧账号默认开启
-            rateLimitDuration: this._getClaudeRateLimitDuration(account)
+            rateLimitDuration: this._getClaudeRateLimitDuration(account),
+            // 账号级临时冷却覆盖
+            disableTempUnavailable: normalizedTempUnavailablePolicy.disableTempUnavailable,
+            tempUnavailable503TtlSeconds:
+              normalizedTempUnavailablePolicy.tempUnavailable503TtlSeconds,
+            tempUnavailable5xxTtlSeconds:
+              normalizedTempUnavailablePolicy.tempUnavailable5xxTtlSeconds
           }
         })
       )
@@ -1209,7 +1259,10 @@ class ClaudeAccountService {
         'extInfo',
         'maxConcurrency',
         'interceptWarmup',
-        'rateLimitDuration'
+        'rateLimitDuration',
+        'disableTempUnavailable',
+        'tempUnavailable503TtlSeconds',
+        'tempUnavailable5xxTtlSeconds'
       ]
       const updatedData = { ...accountData }
       let shouldClearAutoStopFields = false
@@ -1227,6 +1280,14 @@ class ClaudeAccountService {
             updatedData[field] = value ? JSON.stringify(value) : ''
           } else if (field === 'priority' || field === 'maxConcurrency') {
             updatedData[field] = value.toString()
+          } else if (field === 'disableTempUnavailable') {
+            updatedData[field] = parseBooleanLike(value) ? 'true' : 'false'
+          } else if (
+            field === 'tempUnavailable503TtlSeconds' ||
+            field === 'tempUnavailable5xxTtlSeconds'
+          ) {
+            const normalizedTtl = normalizeOptionalNonNegativeInteger(value)
+            updatedData[field] = normalizedTtl !== null ? normalizedTtl.toString() : ''
           } else if (field === 'rateLimitDuration') {
             updatedData[field] = Math.max(parseInt(value, 10) || 0, 0).toString()
           } else if (field === 'subscriptionInfo') {
@@ -1886,6 +1947,32 @@ class ClaudeAccountService {
         throw new Error('Account not found')
       }
 
+      // disableAutoProtection 检查：跳过自动禁用，仅记录错误历史
+      if (
+        accountData.disableAutoProtection === true ||
+        accountData.disableAutoProtection === 'true'
+      ) {
+        logger.info(
+          `🛡️ Account ${accountData.name} (${accountId}) has auto-protection disabled, skipping rate limit marking`
+        )
+        upstreamErrorHelper
+          .recordErrorHistory(accountId, 'claude-official', 429, 'rate_limit')
+          .catch(() => {})
+        return { success: true, skipped: true }
+      }
+
+      // 无上游权威 reset 时间的 429 大概率不是真实限流（如 overage、org_level_disabled、extra usage），
+      // 不标记账号限流，直接透传错误给客户端（与 sub2api 对 Anthropic 平台无 reset 头 429 的处理一致）
+      if (!rateLimitResetTimestamp) {
+        logger.warn(
+          `⚠️ 429 without authoritative reset header for account ${accountData.name} (${accountId}), skipping rate limit marking`
+        )
+        upstreamErrorHelper
+          .recordErrorHistory(accountId, 'claude-official', 429, 'rate_limit')
+          .catch(() => {})
+        return { success: true, skipped: true }
+      }
+
       const rateLimitDuration = this._getClaudeRateLimitDuration(accountData)
       if (rateLimitDuration === 0) {
         logger.info(
@@ -1958,12 +2045,141 @@ class ClaudeAccountService {
   }
 
   // 🚦 标记 Claude 官方账号的模型额度桶，不再把整个账号停调度
+  _modelRateLimitFields(family) {
+    return {
+      atField: `${family}RateLimitedAt`,
+      endField: `${family}RateLimitEndAt`
+    }
+  }
+
+  async getAccountModelRateLimitInfo(accountId, family, accountData = null) {
+    try {
+      const { atField, endField } = this._modelRateLimitFields(family)
+      const data = accountData || (await redis.getClaudeAccount(accountId))
+      if (!data || Object.keys(data).length === 0 || !data[endField]) {
+        return { isRateLimited: false, rateLimitedAt: null, resetAt: null, minutesRemaining: 0 }
+      }
+
+      const resetAtMs = Date.parse(data[endField])
+      if (Number.isNaN(resetAtMs)) {
+        return {
+          isRateLimited: false,
+          rateLimitedAt: data[atField] || null,
+          resetAt: null,
+          minutesRemaining: 0
+        }
+      }
+
+      const nowMs = Date.now()
+      if (nowMs >= resetAtMs) {
+        // 自动清理过期标记，避免前端持续显示陈旧状态
+        await this.clearAccountModelRateLimit(accountId, family).catch(() => {})
+        return {
+          isRateLimited: false,
+          rateLimitedAt: data[atField] || null,
+          resetAt: data[endField],
+          minutesRemaining: 0
+        }
+      }
+
+      return {
+        isRateLimited: true,
+        rateLimitedAt: data[atField] || null,
+        resetAt: data[endField],
+        minutesRemaining: Math.max(0, Math.ceil((resetAtMs - nowMs) / (1000 * 60)))
+      }
+    } catch (error) {
+      logger.error(`❌ Failed to get ${family} rate limit info for account: ${accountId}`, error)
+      return { isRateLimited: false, rateLimitedAt: null, resetAt: null, minutesRemaining: 0 }
+    }
+  }
+
+  // 🔍 检查账号在某个模型家族上是否处于限流状态（自动清理过期标记）
+  async isAccountModelRateLimited(accountId, family) {
+    try {
+      const { endField } = this._modelRateLimitFields(family)
+      const accountData = await redis.getClaudeAccount(accountId)
+      if (!accountData || Object.keys(accountData).length === 0 || !accountData[endField]) {
+        return false
+      }
+
+      const resetTime = new Date(accountData[endField])
+      if (Number.isNaN(resetTime.getTime()) || new Date() >= resetTime) {
+        await this.clearAccountModelRateLimit(accountId, family)
+        return false
+      }
+
+      return true
+    } catch (error) {
+      logger.error(
+        `❌ Failed to check ${family} rate limit status for account: ${accountId}`,
+        error
+      )
+      return false
+    }
+  }
+
+  // ♻️ 检查并清理已过期的模型家族限流标记
+  async clearExpiredModelRateLimit(accountId, family) {
+    try {
+      const { endField } = this._modelRateLimitFields(family)
+      const accountData = await redis.getClaudeAccount(accountId)
+      if (!accountData || Object.keys(accountData).length === 0 || !accountData[endField]) {
+        return { success: true }
+      }
+
+      const resetTime = new Date(accountData[endField])
+      if (Number.isNaN(resetTime.getTime()) || new Date() >= resetTime) {
+        await this.clearAccountModelRateLimit(accountId, family)
+      }
+
+      return { success: true }
+    } catch (error) {
+      logger.error(
+        `❌ Failed to clear expired ${family} rate limit for account: ${accountId}`,
+        error
+      )
+      throw error
+    }
+  }
+
+  // ---- 以下为按模型家族限流的兼容封装：保持既有调用方与 Redis 字段名不变 ----
+
+  // 🚫 标记账号的 Opus 限流状态（不影响其他模型调度）
+  async markAccountFableRateLimited(accountId, rateLimitResetTimestamp = null) {
+    return this.markAccountModelRateLimited(accountId, 'fable', rateLimitResetTimestamp)
+  }
+
+  // ✅ 清除账号的 Fable 限流状态
+  async clearAccountFableRateLimit(accountId) {
+    return this.clearAccountModelRateLimit(accountId, 'fable')
+  }
+
+  // 📊 获取账号 Fable 限流信息（自动清理过期状态）
+  async getAccountFableRateLimitInfo(accountId, accountData = null) {
+    return this.getAccountModelRateLimitInfo(accountId, 'fable', accountData)
+  }
+
+  // 🔍 检查账号是否处于 Fable 限流状态（自动清理过期标记）
+  async isAccountFableRateLimited(accountId) {
+    return this.isAccountModelRateLimited(accountId, 'fable')
+  }
+
+  // ♻️ 检查并清理已过期的 Fable 限流标记
+  async clearExpiredFableRateLimit(accountId) {
+    return this.clearExpiredModelRateLimit(accountId, 'fable')
+  }
+
+  // ✅ 移除账号的限流状态
   async markAccountModelRateLimited(
     accountId,
     bucket,
     rateLimitResetTimestamp = null,
     metadata = {}
   ) {
+    if (RATE_LIMITED_MODEL_FAMILIES.includes(bucket)) {
+      bucket = `weekly_${bucket}`
+    }
     try {
       const accountData = await redis.getClaudeAccount(accountId)
       if (!accountData || Object.keys(accountData).length === 0) {
@@ -2008,6 +2224,9 @@ class ClaudeAccountService {
   }
 
   async clearAccountModelRateLimit(accountId, bucket) {
+    if (RATE_LIMITED_MODEL_FAMILIES.includes(bucket)) {
+      bucket = `weekly_${bucket}`
+    }
     try {
       const accountData = await redis.getClaudeAccount(accountId)
       if (!accountData || Object.keys(accountData).length === 0) {
@@ -2017,15 +2236,14 @@ class ClaudeAccountService {
       const buckets = this._getClaudeRateLimitBuckets(accountData)
       delete buckets[bucket]
 
-      if (bucket === 'weekly_opus') {
-        delete accountData.opusRateLimitedAt
-        delete accountData.opusRateLimitEndAt
-        if (redis.client && typeof redis.client.hdel === 'function') {
-          await redis.client.hdel(
-            `claude:account:${accountId}`,
-            'opusRateLimitedAt',
-            'opusRateLimitEndAt'
-          )
+      for (const family of RATE_LIMITED_MODEL_FAMILIES.filter(
+        (name) => bucket === `weekly_${name}`
+      )) {
+        const { atField, endField } = this._modelRateLimitFields(family)
+        delete accountData[atField]
+        delete accountData[endField]
+        if (redis.client?.hdel) {
+          await redis.client.hdel(`claude:account:${accountId}`, atField, endField)
         }
       }
 
@@ -2056,15 +2274,14 @@ class ClaudeAccountService {
         }
       }
 
-      if (cleared.includes('weekly_opus')) {
-        delete currentAccount.opusRateLimitedAt
-        delete currentAccount.opusRateLimitEndAt
-        if (redis.client && typeof redis.client.hdel === 'function') {
-          await redis.client.hdel(
-            `claude:account:${accountId}`,
-            'opusRateLimitedAt',
-            'opusRateLimitEndAt'
-          )
+      for (const family of RATE_LIMITED_MODEL_FAMILIES.filter((name) =>
+        cleared.includes(`weekly_${name}`)
+      )) {
+        const { atField, endField } = this._modelRateLimitFields(family)
+        delete currentAccount[atField]
+        delete currentAccount[endField]
+        if (redis.client?.hdel) {
+          await redis.client.hdel(`claude:account:${accountId}`, atField, endField)
         }
       }
 
@@ -2556,7 +2773,7 @@ class ClaudeAccountService {
         'rateLimitAutoStopped'
       )
 
-      logger.success(`✅ Rate limit removed for account: ${accountData.name} (${accountId})`)
+      logger.success(`Rate limit removed for account: ${accountData.name} (${accountId})`)
 
       return { success: true }
     } catch (error) {
@@ -2942,6 +3159,33 @@ class ClaudeAccountService {
     }
   }
 
+  // 🧮 从上游 limits[] 中提取「按模型限定的周窗口」
+  // 形如：{ kind: 'weekly_scoped', percent, resets_at, scope: { model: { display_name } } }
+  _extractWeeklyScopedModels(limits) {
+    if (!Array.isArray(limits)) {
+      return []
+    }
+
+    const result = []
+    for (const limit of limits) {
+      if (!limit || limit.kind !== 'weekly_scoped') {
+        continue
+      }
+      const modelName = limit.scope?.model?.display_name
+      if (!modelName) {
+        continue
+      }
+      result.push({
+        modelName: String(modelName),
+        utilization: this._toNumberOrNull(limit.percent),
+        resetsAt: limit.resets_at || null,
+        severity: limit.severity || null,
+        isActive: limit.is_active === true
+      })
+    }
+    return result
+  }
+
   // 📊 构建 Claude Usage 快照（从 Redis 数据）
   buildClaudeUsageSnapshot(accountData) {
     const updatedAt = accountData.claudeUsageUpdatedAt
@@ -2953,15 +3197,36 @@ class ClaudeAccountService {
     const sevenDayOpusUtilization = this._toNumberOrNull(accountData.claudeSevenDayOpusUtilization)
     const sevenDayOpusResetsAt = accountData.claudeSevenDayOpusResetsAt
 
+    let scopedModels = []
+    if (accountData.claudeWeeklyScopedModels) {
+      try {
+        const parsed = JSON.parse(accountData.claudeWeeklyScopedModels)
+        if (Array.isArray(parsed)) {
+          scopedModels = parsed
+        }
+      } catch {
+        // 脏数据不应该让整个用量快照失败
+        scopedModels = []
+      }
+    }
+
     const hasFiveHourData = fiveHourUtilization !== null || fiveHourResetsAt
     const hasSevenDayData = sevenDayUtilization !== null || sevenDayResetsAt
     const hasSevenDayOpusData = sevenDayOpusUtilization !== null || sevenDayOpusResetsAt
 
-    if (!updatedAt && !hasFiveHourData && !hasSevenDayData && !hasSevenDayOpusData) {
+    if (
+      !updatedAt &&
+      !hasFiveHourData &&
+      !hasSevenDayData &&
+      !hasSevenDayOpusData &&
+      scopedModels.length === 0
+    ) {
       return null
     }
 
     const now = Date.now()
+    const remainingFrom = (resetsAt) =>
+      resetsAt ? Math.max(0, Math.floor((new Date(resetsAt).getTime() - now) / 1000)) : null
 
     return {
       updatedAt,
@@ -2985,7 +3250,21 @@ class ClaudeAccountService {
         remainingSeconds: sevenDayOpusResetsAt
           ? Math.max(0, Math.floor((new Date(sevenDayOpusResetsAt).getTime() - now) / 1000))
           : null
-      }
+      },
+      // 上游按模型限定的周窗口（如 Fable），由 limits[] 解析而来。
+      // Redis 里可能存着 [null] 这类脏数据（Array.isArray 放行），而本方法的调用点
+      // 之一在 claudeAccounts.js 的 try 之外，抛异常会被 Promise.allSettled 无声吞掉，
+      // 表现为该账号所有用量条凭空消失。先过滤掉非对象元素。
+      sevenDayScopedModels: scopedModels
+        .filter((item) => item && typeof item === 'object')
+        .map((item) => ({
+          modelName: item.modelName,
+          utilization: this._toNumberOrNull(item.utilization),
+          resetsAt: item.resetsAt || null,
+          severity: item.severity || null,
+          isActive: item.isActive === true,
+          remainingSeconds: remainingFrom(item.resetsAt)
+        }))
     }
   }
 
@@ -3027,9 +3306,24 @@ class ClaudeAccountService {
       }
     }
 
-    if (Object.keys(updates).length === 0) {
+    // 按模型限定的周窗口。
+    // 上游把这类额度放在 limits[] 里，而不是顶层的具名窗口：
+    //   { kind: "weekly_scoped", percent: 9, resets_at: "...",
+    //     scope: { model: { display_name: "Fable" } }, is_active: true }
+    // 顶层的 seven_day_opus / seven_day_sonnet 对这些账号一直是 null，
+    // 真正有数据的是这里，所以模型级用量必须从 limits[] 取。
+    const scopedModels = this._extractWeeklyScopedModels(usageData.limits)
+
+    // 上游什么都没回传时保持原样返回，不去 bump claudeUsageUpdatedAt
+    if (Object.keys(updates).length === 0 && scopedModels.length === 0) {
       return
     }
+
+    // 只要本次有任何窗口数据，就连空数组一起写回（而不是「非空才写」）。
+    // setClaudeAccount 走的是 Object.assign 合并，只在非空时写会让上游停止返回该
+    // 条目之后旧快照永久留在 Redis —— resetsAt 落到过去、remainingSeconds 恒为 0，
+    // 前端就一直挂着一条百分比冻结的僵尸进度条。
+    updates.claudeWeeklyScopedModels = JSON.stringify(scopedModels)
 
     updates.claudeUsageUpdatedAt = new Date().toISOString()
 
@@ -3106,14 +3400,21 @@ class ClaudeAccountService {
           organizationType: profileData.organization?.organization_type
         })
 
+        const organizationType = String(
+          profileData.organization?.organization_type || ''
+        ).toLowerCase()
+        const isEnterpriseOrg = organizationType === 'claude_enterprise'
+        const hasClaudeMax = profileData.account?.has_claude_max === true || isEnterpriseOrg
+        const hasClaudePro = profileData.account?.has_claude_pro === true && !hasClaudeMax
+
         // 构建订阅信息
         const subscriptionInfo = {
           // 账号信息
           email: profileData.account?.email,
           fullName: profileData.account?.full_name,
           displayName: profileData.account?.display_name,
-          hasClaudeMax: profileData.account?.has_claude_max || false,
-          hasClaudePro: profileData.account?.has_claude_pro || false,
+          hasClaudeMax,
+          hasClaudePro,
           accountUuid: profileData.account?.uuid,
 
           // 组织信息
@@ -3231,7 +3532,7 @@ class ClaudeAccountService {
         await new Promise((resolve) => setTimeout(resolve, 1000))
       }
 
-      logger.success(`✅ Profile update completed: ${successCount} success, ${failureCount} failed`)
+      logger.success(`Profile update completed: ${successCount} success, ${failureCount} failed`)
 
       return {
         totalAccounts: accounts.length,
@@ -3299,11 +3600,11 @@ class ClaudeAccountService {
         }
       }
 
-      logger.success('✅ Session window initialization completed:')
-      logger.success(`   📊 Total accounts: ${accounts.length}`)
-      logger.success(`   ✅ Valid windows: ${validWindowCount}`)
-      logger.success(`   ⏰ Expired windows: ${expiredWindowCount}`)
-      logger.success(`   📭 No windows: ${noWindowCount}`)
+      logger.success('Session window initialization completed:')
+      logger.success(`   Total accounts: ${accounts.length}`)
+      logger.success(`   Valid windows: ${validWindowCount}`)
+      logger.success(`   Expired windows: ${expiredWindowCount}`)
+      logger.success(`   No windows: ${noWindowCount}`)
 
       return {
         total: accounts.length,
@@ -3351,6 +3652,21 @@ class ClaudeAccountService {
       const accountData = await redis.getClaudeAccount(accountId)
       if (!accountData || Object.keys(accountData).length === 0) {
         throw new Error('Account not found')
+      }
+
+      // disableAutoProtection 检查：跳过自动禁用，仅记录错误历史
+      if (
+        accountData.disableAutoProtection === true ||
+        accountData.disableAutoProtection === 'true'
+      ) {
+        logger.info(
+          `🛡️ Account ${accountData.name} (${accountId}) has auto-protection disabled, skipping ${errorType} marking`
+        )
+        const statusCode = errorType === 'unauthorized' ? 401 : 403
+        upstreamErrorHelper
+          .recordErrorHistory(accountId, 'claude-official', statusCode, errorType)
+          .catch(() => {})
+        return { success: true, skipped: true }
       }
 
       // 更新账户状态
@@ -3452,6 +3768,12 @@ class ClaudeAccountService {
       delete updatedAccountData.tempErrorAt
       delete updatedAccountData.sessionWindowStart
       delete updatedAccountData.sessionWindowEnd
+      for (const family of RATE_LIMITED_MODEL_FAMILIES) {
+        const { atField, endField } = this._modelRateLimitFields(family)
+        delete updatedAccountData[atField]
+        delete updatedAccountData[endField]
+      }
+      delete updatedAccountData.lastOverloadAt
 
       // 保存更新后的账户数据
       await redis.setClaudeAccount(accountId, updatedAccountData)
@@ -3470,6 +3792,11 @@ class ClaudeAccountService {
         'tempErrorAt',
         'sessionWindowStart',
         'sessionWindowEnd',
+        ...RATE_LIMITED_MODEL_FAMILIES.flatMap((family) => [
+          `${family}RateLimitedAt`,
+          `${family}RateLimitEndAt`
+        ]),
+        'lastOverloadAt',
         // 新的独立标记
         'rateLimitAutoStopped',
         'fiveHourAutoStopped',
@@ -3497,6 +3824,16 @@ class ClaudeAccountService {
       const serverErrorKey = `claude_account:${accountId}:5xx_errors`
       await redis.client.del(serverErrorKey)
       await redis.client.del(`temp_unavailable:claude-official:${accountId}`)
+
+      // 清除过载状态
+      const overloadKey = `account:overload:${accountId}`
+      await redis.client.del(overloadKey)
+
+      // 清除临时不可用状态
+      await Promise.all([
+        upstreamErrorHelper.clearTempUnavailable(accountId, 'claude-official').catch(() => {}),
+        upstreamErrorHelper.clearTempUnavailable(accountId, 'claude').catch(() => {})
+      ])
 
       logger.info(
         `✅ Successfully reset all error states for account ${accountData.name} (${accountId})`
@@ -3625,6 +3962,20 @@ class ClaudeAccountService {
       const accountData = await redis.getClaudeAccount(accountId)
       if (!accountData || Object.keys(accountData).length === 0) {
         throw new Error('Account not found')
+      }
+
+      // disableAutoProtection 检查：跳过自动禁用，仅记录错误历史
+      if (
+        accountData.disableAutoProtection === true ||
+        accountData.disableAutoProtection === 'true'
+      ) {
+        logger.info(
+          `🛡️ Account ${accountData.name} (${accountId}) has auto-protection disabled, skipping temp error marking`
+        )
+        upstreamErrorHelper
+          .recordErrorHistory(accountId, 'claude-official', 500, 'server_error')
+          .catch(() => {})
+        return { success: true, skipped: true }
       }
 
       // 更新账户状态
@@ -3779,6 +4130,20 @@ class ClaudeAccountService {
       const accountData = await redis.getClaudeAccount(accountId)
       if (!accountData) {
         throw new Error('Account not found')
+      }
+
+      // disableAutoProtection 检查：跳过过载标记，仅记录错误历史
+      if (
+        accountData.disableAutoProtection === true ||
+        accountData.disableAutoProtection === 'true'
+      ) {
+        logger.info(
+          `🛡️ Account ${accountData.name} (${accountId}) has auto-protection disabled, skipping overload marking`
+        )
+        upstreamErrorHelper
+          .recordErrorHistory(accountId, 'claude-official', 529, 'overload')
+          .catch(() => {})
+        return { success: true, skipped: true }
       }
 
       // 获取配置的过载处理时间（分钟）
@@ -4138,6 +4503,28 @@ class ClaudeAccountService {
       return parsed && typeof parsed === 'object' ? parsed : null
     } catch (error) {
       logger.warn('⚠️ 解析扩展信息失败，已忽略：', error.message)
+      return null
+    }
+  }
+
+  _safeParseAccountFieldJson(value, fieldName, accountId = '') {
+    if (!value) {
+      return null
+    }
+    if (typeof value === 'object') {
+      return value
+    }
+    if (typeof value !== 'string') {
+      return null
+    }
+
+    try {
+      const parsed = JSON.parse(value)
+      return parsed && typeof parsed === 'object' ? parsed : null
+    } catch (error) {
+      logger.warn(
+        `⚠️ Failed to parse ${fieldName} for Claude account ${accountId || 'unknown'}, ignored: ${error.message}`
+      )
       return null
     }
   }

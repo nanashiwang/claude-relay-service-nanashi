@@ -1,4 +1,11 @@
 const crypto = require('crypto')
+const { mapToErrorCode } = require('./errorSanitizer')
+
+// 将原始错误信息映射为安全的标准错误码消息
+const sanitizeErrorMsg = (msg) => {
+  const mapped = mapToErrorCode({ message: msg }, { logOriginal: false })
+  return `[${mapped.code}] ${mapped.message}`
+}
 
 /**
  * 生成随机十六进制字符串
@@ -66,17 +73,17 @@ function createClaudeTestPayload(model = 'claude-sonnet-4-5-20250929', options =
   return payload
 }
 
-function createGeminiTestPayload() {
+function createGeminiTestPayload(_model, { prompt = 'hi', maxTokens = 128 } = {}) {
   return {
     contents: [
       {
         role: 'user',
-        parts: [{ text: 'hi' }]
+        parts: [{ text: prompt }]
       }
     ],
     generationConfig: {
       temperature: 0.2,
-      maxOutputTokens: 128
+      maxOutputTokens: maxTokens
     }
   }
 }
@@ -402,7 +409,6 @@ async function sendStreamTestRequest(options) {
   }
 }
 
-
 function extractCodexStreamDelta(data) {
   if (!data || typeof data !== 'object') {
     return ''
@@ -692,7 +698,48 @@ async function sendJsonTestRequest(options) {
   }
 }
 
+function createOpenAITestPayload(model = 'gpt-5', options = {}) {
+  const { prompt = 'hi', maxTokens = 100, stream = true } = options
+  return {
+    model,
+    input: [
+      {
+        role: 'user',
+        content: prompt
+      }
+    ],
+    max_output_tokens: maxTokens,
+    stream
+  }
+}
+
+/**
+ * 生成 Chat Completions 测试请求体（用于 Azure OpenAI 等 Chat Completions 端点）
+ * @param {string} model - 模型名称
+ * @param {object} options - 可选配置
+ * @param {string} options.prompt - 自定义提示词（默认 'hi'）
+ * @param {number} options.maxTokens - 最大输出 token（默认 100）
+ * @returns {object} 测试请求体
+ */
+function createChatCompletionsTestPayload(model = 'gpt-4o-mini', options = {}) {
+  const { prompt = 'hi', maxTokens = 100 } = options
+  return {
+    model,
+    messages: [
+      {
+        role: 'user',
+        content: prompt
+      }
+    ],
+    max_tokens: maxTokens
+  }
+}
+
 module.exports = {
+  createOpenAITestPayload,
+  createChatCompletionsTestPayload,
+  extractErrorMessage,
+  sanitizeErrorMsg,
   randomHex,
   generateSessionString,
   createClaudeTestPayload,

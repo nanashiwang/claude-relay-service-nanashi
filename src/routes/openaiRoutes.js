@@ -1,3 +1,4 @@
+const { createRequestDetailMeta } = require('../utils/requestDetailHelper')
 const express = require('express')
 const axios = require('axios')
 const router = express.Router()
@@ -226,6 +227,17 @@ function sendOpenAIStreamErrorEvent(res, error, source = 'upstream_stream_error'
 }
 
 const OPENAI_COMPAT_MODE_CHAT_COMPLETIONS = 'chat_completions'
+
+function getCodexCompatibleModel(requestedModel = null) {
+  const isCodexModel =
+    typeof requestedModel === 'string' && requestedModel.toLowerCase().includes('codex')
+
+  if (requestedModel && requestedModel.startsWith('gpt-5-') && !isCodexModel) {
+    return 'gpt-5'
+  }
+
+  return requestedModel
+}
 
 function isChatCompletionsCompatMode(req) {
   return req?._openaiCompatMode === OPENAI_COMPAT_MODE_CHAT_COMPLETIONS
@@ -1152,16 +1164,6 @@ const handleResponses = async (req, res) => {
     }
 
     // 从请求头或请求体中提取会话 ID
-    const stickySession = resolveOpenAIStickySessionContext(req, apiKeyData.id)
-    const { sessionId } = stickySession
-    ;({ sessionHash } = stickySession)
-
-    if (sessionHash && stickySession.source) {
-      logger.debug(
-        `OpenAI sticky session resolved from ${stickySession.source} (apiKeyScoped=${!!apiKeyData.id}): ${sessionHash.substring(0, 12)}...`
-      )
-    }
-
     const isChatCompletionsCompat = isChatCompletionsCompatMode(req)
     const originalRequestBody =
       req.body && typeof req.body === 'object' ? { ...req.body } : req.body
@@ -1270,6 +1272,18 @@ const handleResponses = async (req, res) => {
       logger.info('🧩 Standard Responses request applied API key payload rules')
     }
 
+    const stickySession = resolveOpenAIStickySessionContext(req, apiKeyData.id)
+    const { sessionId } = stickySession
+    ;({ sessionHash } = stickySession)
+
+    if (sessionHash && stickySession.source) {
+      logger.debug(
+        `OpenAI sticky session resolved from ${stickySession.source} (apiKeyScoped=${!!apiKeyData.id}): ${sessionHash.substring(0, 12)}...`
+      )
+    }
+
+    req._serviceTier = req.body?.service_tier || null
+    const schedulerModel = getCodexCompatibleModel(requestedModel)
     // 使用调度器选择账户
     let shouldRetryWithAnotherAccount = false
     do {
@@ -1277,7 +1291,7 @@ const handleResponses = async (req, res) => {
       ;({ accessToken, accountId, accountType, proxy, account } = await getOpenAIAuthToken(
         apiKeyData,
         sessionHash,
-        requestedModel
+        schedulerModel
       ))
 
       if (isChatCompletionsCompat) {
@@ -1290,6 +1304,9 @@ const handleResponses = async (req, res) => {
       if (accountType === 'openai-responses') {
         logger.info(`🔀 Using OpenAI-Responses relay service for account: ${account.name}`)
         return await openaiResponsesRelayService.handleRequest(req, res, account, apiKeyData)
+      }
+      if (schedulerModel && requestedModel !== schedulerModel) {
+        req.body.model = schedulerModel
       }
       // 基于白名单构造上游所需的请求头，确保键为小写且值受控
       const incoming = req.headers || {}
@@ -1736,7 +1753,10 @@ const handleResponses = async (req, res) => {
             cacheCreateTokens,
             cacheReadTokens,
             actualModel,
-            accountId
+            accountId,
+            'openai',
+            req._serviceTier,
+            createRequestDetailMeta(req, { statusCode: res.statusCode })
           )
 
           logger.info(
@@ -2088,7 +2108,10 @@ const handleResponses = async (req, res) => {
             cacheCreateTokens,
             cacheReadTokens,
             modelToRecord,
-            accountId
+            accountId,
+            'openai',
+            req._serviceTier,
+            createRequestDetailMeta(req, { statusCode: res.statusCode })
           )
 
           logger.info(

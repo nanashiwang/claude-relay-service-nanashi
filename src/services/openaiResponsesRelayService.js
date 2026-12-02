@@ -1,3 +1,4 @@
+const { createRequestDetailMeta } = require('../utils/requestDetailHelper')
 const axios = require('axios')
 const ProxyHelper = require('../utils/proxyHelper')
 const logger = require('../utils/logger')
@@ -669,14 +670,21 @@ class OpenAIResponsesRelayService {
         ? req._openaiCompatClientWantsStream === true
         : req.body?.stream === true
       const upstreamUseStream = true
-      const upstreamPath = isChatCompletionsCompat ? '/v1/responses' : req.path
+      let upstreamPath = isChatCompletionsCompat ? '/v1/responses' : req.path
+      if (fullAccount.providerEndpoint !== 'auto' && /\/chat\/completions$/.test(upstreamPath)) {
+        upstreamPath = upstreamPath.replace(/chat\/completions$/, 'responses')
+      }
+      const baseApi = (fullAccount.baseApi || '').replace(/\/+$/, '')
+      if (baseApi.endsWith('/v1') && upstreamPath.startsWith('/v1/')) {
+        upstreamPath = upstreamPath.slice(3)
+      }
       const upstreamBody = isChatCompletionsCompat
         ? ensureResponsesInstructions(req.body || {})
         : { ...(req.body || {}) }
       upstreamBody.stream = upstreamUseStream
 
       // 构建目标 URL
-      const targetUrl = `${fullAccount.baseApi}${upstreamPath}`
+      const targetUrl = `${baseApi}${upstreamPath}`
       logger.info(`🎯 Forwarding to: ${targetUrl}`)
 
       // 构建请求头 - 使用统一的 headerFilter 移除 CDN headers
@@ -1217,7 +1225,10 @@ class OpenAIResponsesRelayService {
             cacheCreateTokens,
             cacheReadTokens,
             modelToRecord,
-            account.id
+            account.id,
+            'openai-responses',
+            res.req?._serviceTier ?? null,
+            createRequestDetailMeta(res.req, { statusCode: res.statusCode })
           )
 
           logger.info(
@@ -1571,7 +1582,10 @@ class OpenAIResponsesRelayService {
         cacheCreateTokens,
         cacheReadTokens,
         modelToRecord,
-        account.id
+        account.id,
+        'openai-responses',
+        res.req?._serviceTier ?? null,
+        createRequestDetailMeta(res.req, { statusCode: res.statusCode })
       )
       await openaiResponsesAccountService.updateAccountUsage(account.id, totalTokens)
 
@@ -1790,7 +1804,10 @@ class OpenAIResponsesRelayService {
           cacheCreateTokens,
           cacheReadTokens,
           actualModel,
-          account.id
+          account.id,
+          'openai-responses',
+          res.req?._serviceTier ?? null,
+          createRequestDetailMeta(res.req, { statusCode: res.statusCode })
         )
 
         logger.info(

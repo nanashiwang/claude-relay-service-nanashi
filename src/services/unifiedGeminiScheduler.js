@@ -1,3 +1,4 @@
+const { isTempUnavailable } = require('../utils/upstreamErrorHelper')
 const geminiAccountService = require('./geminiAccountService')
 const geminiApiAccountService = require('./geminiApiAccountService')
 const accountGroupService = require('./accountGroupService')
@@ -96,6 +97,9 @@ class UnifiedGeminiScheduler {
       return false
     }
 
+    if (accountType && (await isTempUnavailable(account.id, accountType))) {
+      return true
+    }
     if (!this._hasRateLimitFlag(account.rateLimitStatus)) {
       return false
     }
@@ -127,7 +131,8 @@ class UnifiedGeminiScheduler {
           if (
             boundAccount &&
             this._isActive(boundAccount.isActive) &&
-            boundAccount.status !== 'error'
+            boundAccount.status !== 'error' &&
+            !(await this._isAccountRateLimitedForScheduling(boundAccount, 'gemini-api'))
           ) {
             logger.info(
               `🎯 Using bound Gemini-API account: ${boundAccount.name} (${accountId}) for API key ${apiKeyData.name}`
@@ -164,7 +169,8 @@ class UnifiedGeminiScheduler {
           if (
             boundAccount &&
             this._isActive(boundAccount.isActive) &&
-            boundAccount.status !== 'error'
+            boundAccount.status !== 'error' &&
+            !(await this._isAccountRateLimitedForScheduling(boundAccount, 'gemini'))
           ) {
             if (
               normalizedOauthProvider &&
@@ -307,7 +313,10 @@ class UnifiedGeminiScheduler {
           this._isActive(boundAccount.isActive) &&
           boundAccount.status !== 'error'
         ) {
-          const isRateLimited = await this._isAccountRateLimitedForScheduling(boundAccount, 'gemini-api')
+          const isRateLimited = await this._isAccountRateLimitedForScheduling(
+            boundAccount,
+            'gemini-api'
+          )
           if (!isRateLimited) {
             // 检查模型支持
             if (
@@ -364,7 +373,10 @@ class UnifiedGeminiScheduler {
           ) {
             return availableAccounts
           }
-          const isRateLimited = await this._isAccountRateLimitedForScheduling(boundAccount, 'gemini')
+          const isRateLimited = await this._isAccountRateLimitedForScheduling(
+            boundAccount,
+            'gemini'
+          )
           if (!isRateLimited) {
             // 检查模型支持
             if (
@@ -522,6 +534,9 @@ class UnifiedGeminiScheduler {
   // 🔍 检查账户是否可用
   async _isAccountAvailable(accountId, accountType) {
     try {
+      if (await isTempUnavailable(accountId, accountType)) {
+        return false
+      }
       if (accountType === 'gemini') {
         const account = await geminiAccountService.getAccount(accountId)
         if (!account || !this._isActive(account.isActive) || account.status === 'error') {
@@ -746,7 +761,12 @@ class UnifiedGeminiScheduler {
   }
 
   // 👥 从分组中选择账户（支持 Gemini OAuth 和 Gemini API 两种账户类型）
-  async selectAccountFromGroup(groupId, sessionHash = null, requestedModel = null, apiKeyData = null) {
+  async selectAccountFromGroup(
+    groupId,
+    sessionHash = null,
+    requestedModel = null,
+    apiKeyData = null
+  ) {
     try {
       // 获取分组信息
       const group = await accountGroupService.getGroup(groupId)

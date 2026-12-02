@@ -1,3 +1,5 @@
+const { resolveRateLimitReset } = require('../utils/rateLimitHeaderHelper')
+const { getRateLimitModelFamily } = require('../utils/modelHelper')
 const https = require('https')
 const zlib = require('zlib')
 const fs = require('fs')
@@ -165,10 +167,10 @@ class ClaudeRelayService {
     return null
   }
 
-  _getClaudeRateLimitResetTimestamp(headers) {
-    const resetHeader = this._getHeaderCaseInsensitive(headers, 'anthropic-ratelimit-unified-reset')
-    const parsedResetTimestamp = resetHeader ? parseInt(resetHeader, 10) : NaN
-    return Number.isNaN(parsedResetTimestamp) ? null : parsedResetTimestamp
+  _getClaudeRateLimitResetTimestamp(headers, model) {
+    return resolveRateLimitReset(headers, getRateLimitModelFamily(model), {
+      maxFallbackSeconds: config.claude?.maxModelRateLimitFallbackSeconds
+    }).resetTimestamp
   }
 
   async _markClaudeModelRateLimit({
@@ -246,6 +248,10 @@ class ClaudeRelayService {
     }
 
     return ''
+  }
+
+  _isExtraUsageRequired429(body) {
+    return this._extractErrorMessage(body).toLowerCase().includes('extra usage')
   }
 
   // 🚫 检查是否为组织被禁用错误
@@ -678,8 +684,11 @@ class ClaudeRelayService {
           await this._handleServerError(accountId, response.statusCode, sessionHash)
         }
         // 检查是否为429状态码
-        else if (response.statusCode === 429) {
-          const parsedResetTimestamp = this._getClaudeRateLimitResetTimestamp(response.headers)
+        else if (response.statusCode === 429 && !this._isExtraUsageRequired429(response.body)) {
+          const parsedResetTimestamp = this._getClaudeRateLimitResetTimestamp(
+            response.headers,
+            requestBody.model
+          )
           const modelRateLimit = await this._markClaudeModelRateLimit({
             accountId,
             accountType,
@@ -906,6 +915,88 @@ class ClaudeRelayService {
   }
 
   // 🔄 处理请求体
+  _patchOrphanedToolUse(messages) {
+    if (!Array.isArray(messages) || messages.length === 0) {
+      return messages
+    }
+
+    const SYNTHETIC_TEXT = '[tool_result missing; tool execution interrupted]'
+    const makeSyntheticResult = (toolUseId) => ({
+      type: 'tool_result',
+      tool_use_id: toolUseId,
+      is_error: true,
+      content: [{ type: 'text', text: SYNTHETIC_TEXT }]
+    })
+
+    const pendingToolUseIds = []
+    const patched = []
+
+    for (const message of messages) {
+      if (!message || !Array.isArray(message.content)) {
+        patched.push(message)
+        continue
+      }
+
+      if (message.role === 'assistant') {
+        if (pendingToolUseIds.length > 0) {
+          patched.push({
+            role: 'user',
+            content: pendingToolUseIds.map(makeSyntheticResult)
+          })
+          logger.warn(
+            `🔧 Patched ${pendingToolUseIds.length} orphaned tool_use(s): ${pendingToolUseIds.join(', ')}`
+          )
+          pendingToolUseIds.length = 0
+        }
+
+        const toolUseIds = message.content
+          .filter((part) => part?.type === 'tool_use' && typeof part.id === 'string')
+          .map((part) => part.id)
+        if (toolUseIds.length > 0) {
+          pendingToolUseIds.push(...toolUseIds)
+        }
+
+        patched.push(message)
+        continue
+      }
+
+      if (message.role === 'user' && pendingToolUseIds.length > 0) {
+        const toolResultIds = new Set(
+          message.content
+            .filter((p) => p?.type === 'tool_result' && typeof p.tool_use_id === 'string')
+            .map((p) => p.tool_use_id)
+        )
+        const missing = pendingToolUseIds.filter((id) => !toolResultIds.has(id))
+
+        if (missing.length > 0) {
+          const synthetic = missing.map(makeSyntheticResult)
+          logger.warn(
+            `🔧 Patched ${missing.length} missing tool_result(s) in user message: ${missing.join(', ')}`
+          )
+          message.content = [...synthetic, ...message.content]
+        }
+
+        pendingToolUseIds.length = 0
+      }
+
+      patched.push(message)
+    }
+
+    if (pendingToolUseIds.length > 0) {
+      patched.push({
+        role: 'user',
+        content: pendingToolUseIds.map(makeSyntheticResult)
+      })
+      logger.warn(
+        `🔧 Patched ${pendingToolUseIds.length} trailing orphaned tool_use(s): ${pendingToolUseIds.join(', ')}`
+      )
+    }
+
+    return patched
+  }
+
+  // 🔄 处理请求体
+
   _processRequestBody(body, account = null) {
     if (!body) {
       return body
@@ -913,6 +1004,9 @@ class ClaudeRelayService {
 
     // 深拷贝请求体
     const processedBody = JSON.parse(JSON.stringify(body))
+    if (Array.isArray(processedBody.messages)) {
+      processedBody.messages = this._patchOrphanedToolUse(processedBody.messages)
+    }
 
     // 验证并限制max_tokens参数
     this._validateAndLimitMaxTokens(processedBody)
@@ -1848,93 +1942,6 @@ class ClaudeRelayService {
 
         // 错误响应处理
         if (res.statusCode !== 200) {
-          if (res.statusCode === 429) {
-            const parsedResetTimestamp = this._getClaudeRateLimitResetTimestamp(res.headers)
-            const isAgentViewAuxiliaryRequest = this._isAgentViewAuxiliaryRequest(
-              body,
-              clientHeaders
-            )
-            const modelRateLimit = isAgentViewAuxiliaryRequest
-              ? { handled: false, bucket: null }
-              : await this._markClaudeModelRateLimit({
-                  accountId,
-                  accountType,
-                  requestedModel: body?.model,
-                  headers: res.headers,
-                  resetTimestamp: parsedResetTimestamp
-                })
-
-            if (modelRateLimit.handled) {
-              logger.warn(
-                `🚫 [Stream] Account ${accountId} hit Claude ${modelRateLimit.bucket} limit, resets at ${new Date(parsedResetTimestamp * 1000).toISOString()}`
-              )
-
-              if (isDedicatedOfficialAccount) {
-                const limitMessage = this._buildClaudeBucketLimitMessage(
-                  modelRateLimit.bucket,
-                  parsedResetTimestamp
-                )
-                if (!responseStream.headersSent) {
-                  responseStream.status(403)
-                  responseStream.setHeader('Content-Type', 'application/json')
-                }
-                responseStream.write(
-                  JSON.stringify({
-                    error: this._getClaudeBucketErrorCode(modelRateLimit.bucket),
-                    message: limitMessage
-                  })
-                )
-                responseStream.end()
-                res.resume()
-                resolve()
-                return
-              }
-            } else {
-              const rateLimitResetTimestamp = parsedResetTimestamp
-              if (isAgentViewAuxiliaryRequest) {
-                logger.warn(
-                  `🚫 [Stream] Agent View auxiliary request hit 429 for account ${accountId}; skipping account-level rate-limit marking`
-                )
-              } else if (!rateLimitResetTimestamp) {
-                logger.warn(
-                  `⚠️ [Stream] 429 without reset header for account ${accountId}, skipping rate limit marking`
-                )
-              } else {
-                await unifiedClaudeScheduler.markAccountRateLimited(
-                  accountId,
-                  accountType,
-                  sessionHash,
-                  rateLimitResetTimestamp
-                )
-                logger.warn(`🚫 [Stream] Rate limit detected for account ${accountId}, status 429`)
-              }
-
-              if (
-                isDedicatedOfficialAccount &&
-                !isAgentViewAuxiliaryRequest &&
-                rateLimitResetTimestamp
-              ) {
-                const limitMessage = this._buildStandardRateLimitMessage(
-                  rateLimitResetTimestamp || account?.rateLimitEndAt
-                )
-                if (!responseStream.headersSent) {
-                  responseStream.status(403)
-                  responseStream.setHeader('Content-Type', 'application/json')
-                }
-                responseStream.write(
-                  JSON.stringify({
-                    error: 'upstream_rate_limited',
-                    message: limitMessage
-                  })
-                )
-                responseStream.end()
-                res.resume()
-                resolve()
-                return
-              }
-            }
-          }
-
           // 🔄 403 重试机制（必须在设置 res.on('data')/res.on('end') 之前处理）
           // 否则重试时旧响应的 on('end') 会与新请求产生竞态条件
           if (res.statusCode === 403) {
@@ -2057,7 +2064,102 @@ class ClaudeRelayService {
             errorData += chunk.toString()
           })
 
-          res.on('end', () => {
+          res.on('end', async () => {
+            try {
+              if (res.statusCode === 429 && !this._isExtraUsageRequired429(errorData)) {
+                const parsedResetTimestamp = this._getClaudeRateLimitResetTimestamp(
+                  res.headers,
+                  body?.model
+                )
+                const isAgentViewAuxiliaryRequest = this._isAgentViewAuxiliaryRequest(
+                  body,
+                  clientHeaders
+                )
+                const modelRateLimit = isAgentViewAuxiliaryRequest
+                  ? { handled: false, bucket: null }
+                  : await this._markClaudeModelRateLimit({
+                      accountId,
+                      accountType,
+                      requestedModel: body?.model,
+                      headers: res.headers,
+                      resetTimestamp: parsedResetTimestamp
+                    })
+
+                if (modelRateLimit.handled) {
+                  logger.warn(
+                    `🚫 [Stream] Account ${accountId} hit Claude ${modelRateLimit.bucket} limit, resets at ${new Date(parsedResetTimestamp * 1000).toISOString()}`
+                  )
+
+                  if (isDedicatedOfficialAccount) {
+                    const limitMessage = this._buildClaudeBucketLimitMessage(
+                      modelRateLimit.bucket,
+                      parsedResetTimestamp
+                    )
+                    if (!responseStream.headersSent) {
+                      responseStream.status(403)
+                      responseStream.setHeader('Content-Type', 'application/json')
+                    }
+                    responseStream.write(
+                      JSON.stringify({
+                        error: this._getClaudeBucketErrorCode(modelRateLimit.bucket),
+                        message: limitMessage
+                      })
+                    )
+                    responseStream.end()
+                    res.resume()
+                    resolve()
+                    return
+                  }
+                } else {
+                  const rateLimitResetTimestamp = parsedResetTimestamp
+                  if (isAgentViewAuxiliaryRequest) {
+                    logger.warn(
+                      `🚫 [Stream] Agent View auxiliary request hit 429 for account ${accountId}; skipping account-level rate-limit marking`
+                    )
+                  } else if (!rateLimitResetTimestamp) {
+                    logger.warn(
+                      `⚠️ [Stream] 429 without reset header for account ${accountId}, skipping rate limit marking`
+                    )
+                  } else {
+                    await unifiedClaudeScheduler.markAccountRateLimited(
+                      accountId,
+                      accountType,
+                      sessionHash,
+                      rateLimitResetTimestamp
+                    )
+                    logger.warn(
+                      `🚫 [Stream] Rate limit detected for account ${accountId}, status 429`
+                    )
+                  }
+
+                  if (
+                    isDedicatedOfficialAccount &&
+                    !isAgentViewAuxiliaryRequest &&
+                    rateLimitResetTimestamp
+                  ) {
+                    const limitMessage = this._buildStandardRateLimitMessage(
+                      rateLimitResetTimestamp || account?.rateLimitEndAt
+                    )
+                    if (!responseStream.headersSent) {
+                      responseStream.status(403)
+                      responseStream.setHeader('Content-Type', 'application/json')
+                    }
+                    responseStream.write(
+                      JSON.stringify({
+                        error: 'upstream_rate_limited',
+                        message: limitMessage
+                      })
+                    )
+                    responseStream.end()
+                    res.resume()
+                    resolve()
+                    return
+                  }
+                }
+              }
+            } catch (error) {
+              logger.warn('Failed to apply Claude rate-limit state:', error)
+            }
             // 响应体拼进消息本体：winston 当前格式会丢弃第二个字符串参数，导致 4xx/5xx 无法排查
             logger.error(
               `❌ Claude API error response (Account: ${account?.name || accountId}): ${String(errorData).substring(0, 2000)}`
@@ -2514,7 +2616,10 @@ class ClaudeRelayService {
 
           // 处理限流状态
           if (rateLimitDetected || res.statusCode === 429) {
-            const parsedResetTimestamp = this._getClaudeRateLimitResetTimestamp(res.headers)
+            const parsedResetTimestamp = this._getClaudeRateLimitResetTimestamp(
+              res.headers,
+              body?.model
+            )
             const isAgentViewAuxiliaryRequest = this._isAgentViewAuxiliaryRequest(
               body,
               clientHeaders

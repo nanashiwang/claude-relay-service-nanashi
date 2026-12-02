@@ -1,10 +1,11 @@
-﻿const redisClient = require('../models/redis')
+const { getPrimaryPrefixedRedisKeys } = require('../utils/redisKeyFilter')
+const redisClient = require('../models/redis')
 const { v4: uuidv4 } = require('uuid')
-const crypto = require('crypto')
 const axios = require('axios')
 const ProxyHelper = require('../utils/proxyHelper')
 const config = require('../../config/config')
 const logger = require('../utils/logger')
+const upstreamErrorHelper = require('../utils/upstreamErrorHelper')
 // const { maskToken } = require('../utils/tokenMask')
 const {
   logRefreshStart,
@@ -13,105 +14,23 @@ const {
   logTokenUsage,
   logRefreshSkipped
 } = require('../utils/tokenRefreshLogger')
-const LRUCache = require('../utils/lruCache')
 const tokenRefreshService = require('./tokenRefreshService')
-const { getPrimaryPrefixedRedisKeys } = require('../utils/redisKeyFilter')
+const { createEncryptor } = require('../utils/commonHelper')
 
-// 鍔犲瘑鐩稿叧甯搁噺
-const ALGORITHM = 'aes-256-cbc'
-const ENCRYPTION_SALT = 'openai-account-salt'
-const IV_LENGTH = 16
-
-// 馃殌 鎬ц兘浼樺寲锛氱紦瀛樻淳鐢熺殑鍔犲瘑瀵嗛挜锛岄伩鍏嶆瘡娆￠噸澶嶈绠?
-// scryptSync 鏄?CPU 瀵嗛泦鍨嬫搷浣滐紝缂撳瓨鍙互鍑忓皯 95%+ 鐨?CPU 鍗犵敤
-let _encryptionKeyCache = null
-
-// 馃攧 瑙ｅ瘑缁撴灉缂撳瓨锛屾彁楂樿В瀵嗘€ц兘
-const decryptCache = new LRUCache(500)
-
-// 鐢熸垚鍔犲瘑瀵嗛挜锛堜娇鐢ㄤ笌 claudeAccountService 鐩稿悓鐨勬柟娉曪級
-function generateEncryptionKey() {
-  if (!_encryptionKeyCache) {
-    _encryptionKeyCache = crypto.scryptSync(config.security.encryptionKey, ENCRYPTION_SALT, 32)
-    logger.info('馃攽 OpenAI encryption key derived and cached for performance optimization')
-  }
-  return _encryptionKeyCache
-}
+// 使用 commonHelper 的加密器
+const encryptor = createEncryptor('openai-account-salt')
+const { encrypt, decrypt } = encryptor
 
 // OpenAI 璐︽埛閿墠缂€
 const OPENAI_ACCOUNT_KEY_PREFIX = 'openai:account:'
 const SHARED_OPENAI_ACCOUNTS_KEY = 'shared_openai_accounts'
 const ACCOUNT_SESSION_MAPPING_PREFIX = 'openai_session_account_mapping:'
 
-// 鍔犲瘑鍑芥暟
-function encrypt(text) {
-  if (!text) {
-    return ''
-  }
-  const key = generateEncryptionKey()
-  const iv = crypto.randomBytes(IV_LENGTH)
-  const cipher = crypto.createCipheriv(ALGORITHM, key, iv)
-  let encrypted = cipher.update(text)
-  encrypted = Buffer.concat([encrypted, cipher.final()])
-  return `${iv.toString('hex')}:${encrypted.toString('hex')}`
-}
-
-// 瑙ｅ瘑鍑芥暟
-function decrypt(text) {
-  if (!text || text === '') {
-    return ''
-  }
-
-  // 妫€鏌ユ槸鍚︽槸鏈夋晥鐨勫姞瀵嗘牸寮忥紙鑷冲皯闇€瑕?32 涓瓧绗︾殑 IV + 鍐掑彿 + 鍔犲瘑鏂囨湰锛?
-  if (text.length < 33 || text.charAt(32) !== ':') {
-    logger.warn('Invalid encrypted text format, returning empty string', {
-      textLength: text ? text.length : 0,
-      char32: text && text.length > 32 ? text.charAt(32) : 'N/A',
-      first50: text ? text.substring(0, 50) : 'N/A'
-    })
-    return ''
-  }
-
-  // 馃幆 妫€鏌ョ紦瀛?
-  const cacheKey = crypto.createHash('sha256').update(text).digest('hex')
-  const cached = decryptCache.get(cacheKey)
-  if (cached !== undefined) {
-    return cached
-  }
-
-  try {
-    const key = generateEncryptionKey()
-    // IV 鏄浐瀹氶暱搴︾殑 32 涓崄鍏繘鍒跺瓧绗︼紙16 瀛楄妭锛?
-    const ivHex = text.substring(0, 32)
-    const encryptedHex = text.substring(33) // 璺宠繃鍐掑彿
-
-    const iv = Buffer.from(ivHex, 'hex')
-    const encryptedText = Buffer.from(encryptedHex, 'hex')
-    const decipher = crypto.createDecipheriv(ALGORITHM, key, iv)
-    let decrypted = decipher.update(encryptedText)
-    decrypted = Buffer.concat([decrypted, decipher.final()])
-    const result = decrypted.toString()
-
-    // 馃捑 瀛樺叆缂撳瓨锛?鍒嗛挓杩囨湡锛?
-    decryptCache.set(cacheKey, result, 5 * 60 * 1000)
-
-    // 馃搳 瀹氭湡鎵撳嵃缂撳瓨缁熻
-    if ((decryptCache.hits + decryptCache.misses) % 1000 === 0) {
-      decryptCache.printStats()
-    }
-
-    return result
-  } catch (error) {
-    logger.error('Decryption error:', error)
-    return ''
-  }
-}
-
-// 馃Ч 瀹氭湡娓呯悊缂撳瓨锛堟瘡10鍒嗛挓锛?
+// 🧹 定期清理缓存（每10分钟）
 setInterval(
   () => {
-    decryptCache.cleanup()
-    logger.info('馃Ч OpenAI decrypt cache cleanup completed', decryptCache.getStats())
+    encryptor.clearCache()
+    logger.info('🧹 OpenAI decrypt cache cleanup completed', encryptor.getStats())
   },
   10 * 60 * 1000
 )
@@ -732,7 +651,12 @@ async function createAccount(accountData) {
     isActive: accountData.isActive !== false ? 'true' : 'false',
     status: 'active',
     schedulable: accountData.schedulable !== false ? 'true' : 'false',
-    lastRefresh: accountData.lastRefresh || now,
+    // 自动防护开关
+    disableAutoProtection:
+      accountData.disableAutoProtection === true || accountData.disableAutoProtection === 'true'
+        ? 'true'
+        : 'false',
+    lastRefresh: now,
     createdAt: now,
     updatedAt: now
   }
@@ -745,6 +669,7 @@ async function createAccount(accountData) {
 
   const client = redisClient.getClientSafe()
   await client.hset(`${OPENAI_ACCOUNT_KEY_PREFIX}${accountId}`, account)
+  await redisClient.addToIndex('openai:account:index', accountId)
 
   // 濡傛灉鏄叡浜处鎴凤紝娣诲姞鍒板叡浜处鎴烽泦鍚?
   if (account.accountType === 'shared') {
@@ -843,7 +768,15 @@ async function updateAccount(accountId, updates) {
     // 鐩存帴淇濆瓨锛屼笉鍋氫换浣曡皟鏁?
   }
 
-  // 鏇存柊璐︽埛绫诲瀷鏃跺鐞嗗叡浜处鎴烽泦鍚?
+  // 处理 disableAutoProtection 布尔值转字符串
+  if (updates.disableAutoProtection !== undefined) {
+    updates.disableAutoProtection =
+      updates.disableAutoProtection === true || updates.disableAutoProtection === 'true'
+        ? 'true'
+        : 'false'
+  }
+
+  // 更新账户类型时处理共享账户集合
   const client = redisClient.getClientSafe()
   if (updates.accountType && updates.accountType !== existingAccount.accountType) {
     if (updates.accountType === 'shared') {
@@ -882,17 +815,18 @@ async function deleteAccount(accountId) {
   // 浠?Redis 鍒犻櫎
   const client = redisClient.getClientSafe()
   await client.del(`${OPENAI_ACCOUNT_KEY_PREFIX}${accountId}`)
+  await redisClient.removeFromIndex('openai:account:index', accountId)
 
   // 无条件从共享账户集合中移除（srem 对不存在的成员是 no-op）
   await client.srem(SHARED_OPENAI_ACCOUNTS_KEY, accountId)
 
-  // 娓呯悊浼氳瘽鏄犲皠
-  const sessionMappings = await client.keys(`${ACCOUNT_SESSION_MAPPING_PREFIX}*`)
-  for (const key of sessionMappings) {
-    const mappedAccountId = await client.get(key)
-    if (mappedAccountId === accountId) {
-      await client.del(key)
-    }
+  // 清理会话映射（使用反向索引）
+  const sessionHashes = await client.smembers(`openai_account_sessions:${accountId}`)
+  if (sessionHashes.length > 0) {
+    const pipeline = client.pipeline()
+    sessionHashes.forEach((hash) => pipeline.del(`${ACCOUNT_SESSION_MAPPING_PREFIX}${hash}`))
+    pipeline.del(`openai_account_sessions:${accountId}`)
+    await pipeline.exec()
   }
 
   logger.info(`Deleted OpenAI account: ${accountId}`)
@@ -1109,6 +1043,9 @@ async function selectAvailableAccount(apiKeyId, sessionHash = null) {
           3600, // 1灏忔椂杩囨湡
           account.id
         )
+        // 反向索引：accountId -> sessionHash（用于删除账户时快速清理）
+        await client.sadd(`openai_account_sessions:${account.id}`, sessionHash)
+        await client.expire(`openai_account_sessions:${account.id}`, 3600)
       }
 
       return account
@@ -1162,6 +1099,8 @@ async function selectAvailableAccount(apiKeyId, sessionHash = null) {
       3600, // 1灏忔椂杩囨湡
       selectedAccount.id
     )
+    await client.sadd(`openai_account_sessions:${selectedAccount.id}`, sessionHash)
+    await client.expire(`openai_account_sessions:${selectedAccount.id}`, 3600)
   }
 
   return selectedAccount
@@ -1181,6 +1120,21 @@ function isRateLimited(account) {
 
 // 璁剧疆璐︽埛闄愭祦鐘舵€?
 async function setAccountRateLimited(accountId, isLimited, resetsInSeconds = null) {
+  // disableAutoProtection 检查（仅在设置限流时）
+  if (isLimited) {
+    const account = await getAccount(accountId)
+    if (
+      account &&
+      (account.disableAutoProtection === true || account.disableAutoProtection === 'true')
+    ) {
+      logger.info(
+        `🛡️ Account ${accountId} has auto-protection disabled, skipping setAccountRateLimited`
+      )
+      upstreamErrorHelper.recordErrorHistory(accountId, 'openai', 429, 'rate_limit').catch(() => {})
+      return
+    }
+  }
+
   const updates = {
     rateLimitStatus: isLimited ? 'limited' : 'normal',
     rateLimitedAt: isLimited ? new Date().toISOString() : null,
@@ -1247,6 +1201,15 @@ async function markAccountUnauthorized(accountId, reason = 'OpenAI账号认证�
     return
   }
 
+  // disableAutoProtection 检查
+  if (account.disableAutoProtection === true || account.disableAutoProtection === 'true') {
+    logger.info(
+      `🛡️ Account ${accountId} has auto-protection disabled, skipping markAccountUnauthorized`
+    )
+    upstreamErrorHelper.recordErrorHistory(accountId, 'openai', 401, 'auth_error').catch(() => {})
+    return
+  }
+
   const now = new Date().toISOString()
   const currentCount = parseInt(account.unauthorizedCount || '0', 10)
   const unauthorizedCount = Number.isFinite(currentCount) ? currentCount + 1 : 1
@@ -1305,7 +1268,10 @@ async function resetAccountStatus(accountId) {
   await updateAccount(accountId, updates)
   logger.info(`鉁?Reset all error status for OpenAI account ${accountId}`)
 
-  // 鍙戦€?Webhook 閫氱煡
+  // 清除临时不可用状态
+  await upstreamErrorHelper.clearTempUnavailable(accountId, 'openai').catch(() => {})
+
+  // 发送 Webhook 通知
   try {
     const webhookNotifier = require('../utils/webhookNotifier')
     await webhookNotifier.sendAccountAnomalyNotification({
@@ -1613,6 +1579,5 @@ module.exports = {
   refreshCodexUsageBatch,
   encrypt,
   decrypt,
-  generateEncryptionKey,
-  decryptCache // 鏆撮湶缂撳瓨瀵硅薄浠ヤ究娴嬭瘯鍜岀洃鎺?
+  encryptor // 暴露加密器以便测试和监控
 }

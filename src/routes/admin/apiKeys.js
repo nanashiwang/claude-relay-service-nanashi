@@ -10,7 +10,7 @@ const requestBodyRuleService = require('../../services/requestBodyRuleService')
 const router = express.Router()
 
 // 有效的权限值列表
-const VALID_PERMISSIONS = ['claude', 'gemini', 'openai', 'droid']
+const VALID_PERMISSIONS = ['claude', 'gemini', 'openai', 'droid', 'grok']
 
 /**
  * 验证权限数组格式
@@ -44,6 +44,27 @@ function validatePermissions(permissions) {
     return null
   }
   return `Permissions must be an array. Valid values are: ${VALID_PERMISSIONS.join(', ')}`
+}
+
+/**
+ * 验证 serviceRates 格式
+ * @param {any} serviceRates - 服务倍率对象
+ * @returns {string|null} - 返回错误消息，null 表示验证通过
+ */
+function validateServiceRates(serviceRates) {
+  if (serviceRates === undefined || serviceRates === null) {
+    return null
+  }
+  if (typeof serviceRates !== 'object' || Array.isArray(serviceRates)) {
+    return 'Service rates must be an object'
+  }
+  for (const [service, rate] of Object.entries(serviceRates)) {
+    const numRate = Number(rate)
+    if (!Number.isFinite(numRate) || numRate < 0) {
+      return `Invalid rate for service "${service}": must be a non-negative number`
+    }
+  }
+  return null
 }
 
 // 👥 用户管理 (用于API Key分配)
@@ -117,14 +138,14 @@ router.get('/api-keys/:keyId/cost-debug', authenticateAdmin, async (req, res) =>
     const costStats = await redis.getCostStats(keyId)
     const dailyCost = await redis.getDailyCost(keyId)
     const today = redis.getDateStringInTimezone()
-    const client = redis.getClientSafe()
 
     // 获取所有相关的Redis键
-    const costKeys = await client.keys(`usage:cost:*:${keyId}:*`)
+    const costKeys = await redis.scanKeys(`usage:cost:*:${keyId}:*`)
+    const costValues = await redis.batchGetChunked(costKeys)
     const keyValues = {}
 
-    for (const key of costKeys) {
-      keyValues[key] = await client.get(key)
+    for (let i = 0; i < costKeys.length; i++) {
+      keyValues[costKeys[i]] = costValues[i]
     }
 
     return res.json({
@@ -325,20 +346,28 @@ router.get('/api-keys', authenticateAdmin, async (req, res) => {
       })
     }
 
-    // 为每个API Key添加owner的displayName
-    for (const apiKey of result.items) {
-      if (apiKey.userId) {
-        try {
-          const user = await userService.getUserById(apiKey.userId, false)
-          if (user) {
-            apiKey.ownerDisplayName = user.displayName || user.username || 'Unknown User'
-          } else {
-            apiKey.ownerDisplayName = 'Unknown User'
-          }
-        } catch (error) {
-          logger.debug(`无法获取用户 ${apiKey.userId} 的信息:`, error)
-          apiKey.ownerDisplayName = 'Unknown User'
+    // 为每个API Key添加owner的displayName（批量获取优化）
+    const userIdsToFetch = [...new Set(result.items.filter((k) => k.userId).map((k) => k.userId))]
+    const userMap = new Map()
+
+    if (userIdsToFetch.length > 0) {
+      // 批量获取用户信息
+      const users = await Promise.all(
+        userIdsToFetch.map((id) => userService.getUserById(id, false).catch(() => null))
+      )
+      userIdsToFetch.forEach((id, i) => {
+        if (users[i]) {
+          userMap.set(id, users[i])
         }
+      })
+    }
+
+    for (const apiKey of result.items) {
+      if (apiKey.userId && userMap.has(apiKey.userId)) {
+        const user = userMap.get(apiKey.userId)
+        apiKey.ownerDisplayName = user.displayName || user.username || 'Unknown User'
+      } else if (apiKey.userId) {
+        apiKey.ownerDisplayName = 'Unknown User'
       } else {
         apiKey.ownerDisplayName =
           apiKey.createdBy === 'admin' ? 'Admin' : apiKey.createdBy || 'Admin'
@@ -609,6 +638,56 @@ router.get('/api-keys/cost-sort-status', authenticateAdmin, async (req, res) => 
   }
 })
 
+// 获取 API Key 索引状态
+router.get('/api-keys/index-status', authenticateAdmin, async (req, res) => {
+  try {
+    const apiKeyIndexService = require('../../services/apiKeyIndexService')
+    const status = await apiKeyIndexService.getStatus()
+    return res.json({ success: true, data: status })
+  } catch (error) {
+    logger.error('❌ Failed to get API Key index status:', error)
+    return res.status(500).json({
+      success: false,
+      error: 'Failed to get index status',
+      message: error.message
+    })
+  }
+})
+
+// 手动重建 API Key 索引
+router.post('/api-keys/index-rebuild', authenticateAdmin, async (req, res) => {
+  try {
+    const apiKeyIndexService = require('../../services/apiKeyIndexService')
+    const status = await apiKeyIndexService.getStatus()
+
+    if (status.building) {
+      return res.status(409).json({
+        success: false,
+        error: 'INDEX_BUILDING',
+        message: '索引正在重建中，请稍后再试',
+        progress: status.progress
+      })
+    }
+
+    // 异步重建，不等待完成
+    apiKeyIndexService.rebuildIndexes().catch((err) => {
+      logger.error('❌ Failed to rebuild API Key index:', err)
+    })
+
+    return res.json({
+      success: true,
+      message: 'API Key 索引重建已开始'
+    })
+  } catch (error) {
+    logger.error('❌ Failed to trigger API Key index rebuild:', error)
+    return res.status(500).json({
+      success: false,
+      error: 'Failed to trigger rebuild',
+      message: error.message
+    })
+  }
+})
+
 // 强制刷新费用排序索引
 router.post('/api-keys/cost-sort-refresh', authenticateAdmin, async (req, res) => {
   try {
@@ -674,28 +753,100 @@ router.get('/supported-clients', authenticateAdmin, async (req, res) => {
 // 获取已存在的标签列表
 router.get('/api-keys/tags', authenticateAdmin, async (req, res) => {
   try {
-    const apiKeys = await apiKeyService.getAllApiKeys()
-    const tagSet = new Set()
-
-    // 收集所有API Keys的标签
-    for (const apiKey of apiKeys) {
-      if (apiKey.tags && Array.isArray(apiKey.tags)) {
-        apiKey.tags.forEach((tag) => {
-          if (tag && tag.trim()) {
-            tagSet.add(tag.trim())
-          }
-        })
-      }
-    }
-
-    // 转换为数组并排序
-    const tags = Array.from(tagSet).sort()
+    const tags = await apiKeyService.getAllTags()
 
     logger.info(`📋 Retrieved ${tags.length} unique tags from API keys`)
     return res.json({ success: true, data: tags })
   } catch (error) {
     logger.error('❌ Failed to get API key tags:', error)
     return res.status(500).json({ error: 'Failed to get API key tags', message: error.message })
+  }
+})
+
+// 获取标签详情（含使用数量）
+router.get('/api-keys/tags/details', authenticateAdmin, async (req, res) => {
+  try {
+    const tagDetails = await apiKeyService.getTagsWithCount()
+    logger.info(`📋 Retrieved ${tagDetails.length} tags with usage counts`)
+    return res.json({ success: true, data: tagDetails })
+  } catch (error) {
+    logger.error('❌ Failed to get tag details:', error)
+    return res.status(500).json({ error: 'Failed to get tag details', message: error.message })
+  }
+})
+
+// 创建新标签
+router.post('/api-keys/tags', authenticateAdmin, async (req, res) => {
+  try {
+    const { name } = req.body
+    if (!name || !name.trim()) {
+      return res.status(400).json({ error: '标签名称不能为空' })
+    }
+
+    const result = await apiKeyService.createTag(name.trim())
+    if (!result.success) {
+      return res.status(400).json({ error: result.error })
+    }
+
+    logger.info(`🏷️ Created new tag: ${name}`)
+    return res.json({ success: true, message: '标签创建成功' })
+  } catch (error) {
+    logger.error('❌ Failed to create tag:', error)
+    return res.status(500).json({ error: 'Failed to create tag', message: error.message })
+  }
+})
+
+// 删除标签（从所有 API Key 中移除）
+router.delete('/api-keys/tags/:tagName', authenticateAdmin, async (req, res) => {
+  try {
+    const { tagName } = req.params
+    if (!tagName) {
+      return res.status(400).json({ error: 'Tag name is required' })
+    }
+
+    const decodedTagName = decodeURIComponent(tagName)
+    const result = await apiKeyService.removeTagFromAllKeys(decodedTagName)
+
+    logger.info(`🏷️ Removed tag "${decodedTagName}" from ${result.affectedCount} API keys`)
+    return res.json({
+      success: true,
+      message: `Tag "${decodedTagName}" removed from ${result.affectedCount} API keys`,
+      affectedCount: result.affectedCount
+    })
+  } catch (error) {
+    logger.error('❌ Failed to delete tag:', error)
+    return res.status(500).json({ error: 'Failed to delete tag', message: error.message })
+  }
+})
+
+// 重命名标签
+router.put('/api-keys/tags/:tagName', authenticateAdmin, async (req, res) => {
+  try {
+    const { tagName } = req.params
+    const { newName } = req.body
+    if (!tagName || !newName || !newName.trim()) {
+      return res.status(400).json({ error: 'Tag name and new name are required' })
+    }
+
+    const decodedTagName = decodeURIComponent(tagName)
+    const trimmedNewName = newName.trim()
+    const result = await apiKeyService.renameTag(decodedTagName, trimmedNewName)
+
+    if (result.error) {
+      return res.status(400).json({ error: result.error })
+    }
+
+    logger.info(
+      `🏷️ Renamed tag "${decodedTagName}" to "${trimmedNewName}" in ${result.affectedCount} API keys`
+    )
+    return res.json({
+      success: true,
+      message: `Tag renamed in ${result.affectedCount} API keys`,
+      affectedCount: result.affectedCount
+    })
+  } catch (error) {
+    logger.error('❌ Failed to rename tag:', error)
+    return res.status(500).json({ error: 'Failed to rename tag', message: error.message })
   }
 })
 
@@ -720,6 +871,7 @@ router.get('/accounts/binding-counts', authenticateAdmin, async (req, res) => {
       azureOpenaiAccountId: {},
       bedrockAccountId: {},
       droidAccountId: {},
+      grokAccountId: {},
       ccrAccountId: {}
     }
 
@@ -766,6 +918,12 @@ router.get('/accounts/binding-counts', authenticateAdmin, async (req, res) => {
       if (key.droidAccountId) {
         const id = key.droidAccountId
         bindingCounts.droidAccountId[id] = (bindingCounts.droidAccountId[id] || 0) + 1
+      }
+
+      // Grok 账户
+      if (key.grokAccountId) {
+        const id = key.grokAccountId
+        bindingCounts.grokAccountId[id] = (bindingCounts.grokAccountId[id] || 0) + 1
       }
 
       // CCR 账户
@@ -873,8 +1031,13 @@ router.post('/api-keys/batch-stats', authenticateAdmin, async (req, res) => {
             cost: 0,
             formattedCost: '$0.00',
             dailyCost: 0,
+            weeklyOpusCost: 0,
             currentWindowCost: 0,
+            currentWindowRequests: 0,
+            currentWindowTokens: 0,
             windowRemainingSeconds: null,
+            windowStartTime: null,
+            windowEndTime: null,
             allTimeCost: 0,
             error: error.message
           }
@@ -932,9 +1095,8 @@ async function calculateKeyStats(keyId, timeRange, startDate, endDate) {
     const currentMonth = `${tzDate.getUTCFullYear()}-${String(tzDate.getUTCMonth() + 1).padStart(2, '0')}`
     searchPatterns.push(`usage:${keyId}:model:monthly:*:${currentMonth}`)
   } else {
-    // all - 获取所有数据（日和月数据都查）
-    searchPatterns.push(`usage:${keyId}:model:daily:*`)
-    searchPatterns.push(`usage:${keyId}:model:monthly:*`)
+    // all - 使用 alltime key（无 TTL，数据完整），避免 daily/monthly 键过期导致数据丢失
+    searchPatterns.push(`usage:${keyId}:model:alltime:*`)
   }
 
   // 使用 SCAN 收集所有匹配的 keys
@@ -948,12 +1110,15 @@ async function calculateKeyStats(keyId, timeRange, startDate, endDate) {
     } while (cursor !== '0')
   }
 
-  // 去重（避免日数据和月数据重复计算）
+  // 去重
   const uniqueKeys = [...new Set(allKeys)]
 
   // 获取实时限制数据（窗口数据不受时间范围筛选影响，始终获取当前窗口状态）
   let dailyCost = 0
+  let weeklyOpusCost = 0 // 字段名沿用 weeklyOpusCost*，语义为"Claude 周费用"
   let currentWindowCost = 0
+  let currentWindowRequests = 0 // 当前窗口请求次数
+  let currentWindowTokens = 0 // 当前窗口 Token 使用量
   let windowRemainingSeconds = null
   let windowStartTime = null
   let windowEndTime = null
@@ -964,48 +1129,33 @@ async function calculateKeyStats(keyId, timeRange, startDate, endDate) {
     const apiKey = await redis.getApiKey(keyId)
     const rateLimitWindow = parseInt(apiKey?.rateLimitWindow) || 0
     const dailyCostLimit = parseFloat(apiKey?.dailyCostLimit) || 0
-    const totalCostLimit = parseFloat(apiKey?.totalCostLimit) || 0
+    const weeklyOpusCostLimit = parseFloat(apiKey?.weeklyOpusCostLimit) || 0
 
     // 只在启用了每日费用限制时查询
     if (dailyCostLimit > 0) {
       dailyCost = await redis.getDailyCost(keyId)
     }
 
-    // 只在启用了总费用限制时查询
-    if (totalCostLimit > 0) {
-      const totalCostKey = `usage:cost:total:${keyId}`
-      allTimeCost = parseFloat((await client.get(totalCostKey)) || '0')
-    }
+    // 始终查询 allTimeCost（用于展示和限额校验）
+    const totalCostKey = `usage:cost:total:${keyId}`
+    allTimeCost = parseFloat((await client.get(totalCostKey)) || '0')
 
-    // 🔧 FIX: 对于 "全部时间" 时间范围，直接使用 allTimeCost
-    // 因为 usage:*:model:daily:* 键有 30 天 TTL，旧数据已经过期
-    if (timeRange === 'all' && allTimeCost > 0) {
-      logger.debug(`📊 使用 allTimeCost 计算 timeRange='all': ${allTimeCost}`)
-
-      return {
-        requests: 0, // 旧数据详情不可用
-        tokens: 0,
-        inputTokens: 0,
-        outputTokens: 0,
-        cacheCreateTokens: 0,
-        cacheReadTokens: 0,
-        cost: allTimeCost,
-        formattedCost: CostCalculator.formatCost(allTimeCost),
-        // 实时限制数据（始终返回，不受时间范围影响）
-        dailyCost,
-        currentWindowCost,
-        windowRemainingSeconds,
-        windowStartTime,
-        windowEndTime,
-        allTimeCost
-      }
+    // 只在启用了 Claude 周费用限制时查询（字段名沿用 weeklyOpusCostLimit）
+    if (weeklyOpusCostLimit > 0) {
+      const resetDay = parseInt(apiKey?.weeklyResetDay || 1)
+      const resetHour = parseInt(apiKey?.weeklyResetHour || 0)
+      weeklyOpusCost = await redis.getWeeklyOpusCost(keyId, resetDay, resetHour)
     }
 
     // 只在启用了窗口限制时查询窗口数据
     if (rateLimitWindow > 0) {
+      const requestCountKey = `rate_limit:requests:${keyId}`
+      const tokenCountKey = `rate_limit:tokens:${keyId}`
       const costCountKey = `rate_limit:cost:${keyId}`
       const windowStartKey = `rate_limit:window_start:${keyId}`
 
+      currentWindowRequests = parseInt((await client.get(requestCountKey)) || '0')
+      currentWindowTokens = parseInt((await client.get(tokenCountKey)) || '0')
       currentWindowCost = parseFloat((await client.get(costCountKey)) || '0')
 
       // 获取窗口开始时间和计算剩余时间
@@ -1022,12 +1172,27 @@ async function calculateKeyStats(keyId, timeRange, startDate, endDate) {
         } else {
           // 窗口已过期
           windowRemainingSeconds = 0
+          currentWindowRequests = 0
+          currentWindowTokens = 0
           currentWindowCost = 0
         }
       }
     }
   } catch (error) {
     logger.warn(`⚠️ 获取实时限制数据失败 (key: ${keyId}):`, error.message)
+  }
+
+  // 构建实时限制数据对象（各分支复用）
+  const limitData = {
+    dailyCost,
+    weeklyOpusCost,
+    currentWindowCost,
+    currentWindowRequests,
+    currentWindowTokens,
+    windowRemainingSeconds,
+    windowStartTime,
+    windowEndTime,
+    allTimeCost
   }
 
   // 如果没有使用数据，返回零值但包含窗口数据
@@ -1040,14 +1205,9 @@ async function calculateKeyStats(keyId, timeRange, startDate, endDate) {
       cacheCreateTokens: 0,
       cacheReadTokens: 0,
       cost: 0,
+      realCost: 0,
       formattedCost: '$0.00',
-      // 实时限制数据（始终返回，不受时间范围影响）
-      dailyCost,
-      currentWindowCost,
-      windowRemainingSeconds,
-      windowStartTime,
-      windowEndTime,
-      allTimeCost
+      ...limitData
     }
   }
 
@@ -1062,10 +1222,13 @@ async function calculateKeyStats(keyId, timeRange, startDate, endDate) {
   const modelStatsMap = new Map()
   let totalRequests = 0
 
+  // alltime key 的模式：usage:{keyId}:model:alltime:{model}
+  const alltimeKeyPattern = /usage:.+:model:alltime:(.+)$/
   // 用于去重：先统计月数据，避免与日数据重复
   const dailyKeyPattern = /usage:.+:model:daily:(.+):\d{4}-\d{2}-\d{2}$/
   const monthlyKeyPattern = /usage:.+:model:monthly:(.+):\d{4}-\d{2}$/
   const currentMonth = `${tzDate.getUTCFullYear()}-${String(tzDate.getUTCMonth() + 1).padStart(2, '0')}`
+  const isAlltimeQuery = timeRange === 'all'
 
   for (let i = 0; i < results.length; i++) {
     const [err, data] = results[i]
@@ -1078,27 +1241,37 @@ async function calculateKeyStats(keyId, timeRange, startDate, endDate) {
     let isMonthly = false
 
     // 提取模型名称
-    const dailyMatch = key.match(dailyKeyPattern)
-    const monthlyMatch = key.match(monthlyKeyPattern)
+    if (isAlltimeQuery) {
+      const alltimeMatch = key.match(alltimeKeyPattern)
+      if (alltimeMatch) {
+        model = alltimeMatch[1]
+      }
+    } else {
+      const dailyMatch = key.match(dailyKeyPattern)
+      const monthlyMatch = key.match(monthlyKeyPattern)
 
-    if (dailyMatch) {
-      model = dailyMatch[1]
-    } else if (monthlyMatch) {
-      model = monthlyMatch[1]
-      isMonthly = true
+      if (dailyMatch) {
+        model = dailyMatch[1]
+      } else if (monthlyMatch) {
+        model = monthlyMatch[1]
+        isMonthly = true
+      }
     }
 
     if (!model) {
       continue
     }
 
-    // 跳过当前月的月数据
-    if (isMonthly && key.includes(`:${currentMonth}`)) {
-      continue
-    }
-    // 跳过非当前月的日数据
-    if (!isMonthly && !key.includes(`:${currentMonth}-`)) {
-      continue
+    // 日/月去重逻辑（alltime 不需要去重）
+    if (!isAlltimeQuery) {
+      // 跳过当前月的月数据（当前月用日数据更精确）
+      if (isMonthly && key.includes(`:${currentMonth}`)) {
+        continue
+      }
+      // 跳过非当前月的日数据（非当前月用月数据）
+      if (!isMonthly && !key.includes(`:${currentMonth}-`)) {
+        continue
+      }
     }
 
     if (!modelStatsMap.has(model)) {
@@ -1107,7 +1280,12 @@ async function calculateKeyStats(keyId, timeRange, startDate, endDate) {
         outputTokens: 0,
         cacheCreateTokens: 0,
         cacheReadTokens: 0,
-        requests: 0
+        ephemeral5mTokens: 0,
+        ephemeral1hTokens: 0,
+        requests: 0,
+        realCostMicro: 0,
+        ratedCostMicro: 0,
+        hasStoredCost: false
       })
     }
 
@@ -1118,13 +1296,25 @@ async function calculateKeyStats(keyId, timeRange, startDate, endDate) {
       parseInt(data.totalCacheCreateTokens) || parseInt(data.cacheCreateTokens) || 0
     stats.cacheReadTokens +=
       parseInt(data.totalCacheReadTokens) || parseInt(data.cacheReadTokens) || 0
+    stats.ephemeral5mTokens +=
+      parseInt(data.totalEphemeral5mTokens) || parseInt(data.ephemeral5mTokens) || 0
+    stats.ephemeral1hTokens +=
+      parseInt(data.totalEphemeral1hTokens) || parseInt(data.ephemeral1hTokens) || 0
     stats.requests += parseInt(data.totalRequests) || parseInt(data.requests) || 0
+
+    // 累加已存储的费用（微美元）
+    if ('realCostMicro' in data || 'ratedCostMicro' in data) {
+      stats.realCostMicro += parseInt(data.realCostMicro) || 0
+      stats.ratedCostMicro += parseInt(data.ratedCostMicro) || 0
+      stats.hasStoredCost = true
+    }
 
     totalRequests += parseInt(data.totalRequests) || parseInt(data.requests) || 0
   }
 
-  // 计算费用
-  let totalCost = 0
+  // 汇总费用：优先使用已存储的费用，仅对无存储费用的旧数据 fallback 到 token 重算
+  let totalRatedCost = 0
+  let totalRealCost = 0
   let inputTokens = 0
   let outputTokens = 0
   let cacheCreateTokens = 0
@@ -1136,16 +1326,30 @@ async function calculateKeyStats(keyId, timeRange, startDate, endDate) {
     cacheCreateTokens += stats.cacheCreateTokens
     cacheReadTokens += stats.cacheReadTokens
 
-    const costResult = CostCalculator.calculateCost(
-      {
+    if (stats.hasStoredCost) {
+      // 使用请求时已计算并存储的费用（精确，包含 1M 上下文、特殊计费等）
+      totalRatedCost += stats.ratedCostMicro / 1000000
+      totalRealCost += stats.realCostMicro / 1000000
+    } else {
+      // Legacy fallback：旧数据没有存储费用，从 token 重算（不精确但聊胜于无）
+      const costUsage = {
         input_tokens: stats.inputTokens,
         output_tokens: stats.outputTokens,
         cache_creation_input_tokens: stats.cacheCreateTokens,
         cache_read_input_tokens: stats.cacheReadTokens
-      },
-      model
-    )
-    totalCost += costResult.costs.total
+      }
+
+      if (stats.ephemeral5mTokens > 0 || stats.ephemeral1hTokens > 0) {
+        costUsage.cache_creation = {
+          ephemeral_5m_input_tokens: stats.ephemeral5mTokens,
+          ephemeral_1h_input_tokens: stats.ephemeral1hTokens
+        }
+      }
+
+      const costResult = CostCalculator.calculateCost(costUsage, model)
+      totalRatedCost += costResult.costs.total
+      totalRealCost += costResult.costs.total
+    }
   }
 
   const tokens = inputTokens + outputTokens + cacheCreateTokens + cacheReadTokens
@@ -1157,15 +1361,10 @@ async function calculateKeyStats(keyId, timeRange, startDate, endDate) {
     outputTokens,
     cacheCreateTokens,
     cacheReadTokens,
-    cost: totalCost,
-    formattedCost: CostCalculator.formatCost(totalCost),
-    // 实时限制数据
-    dailyCost,
-    currentWindowCost,
-    windowRemainingSeconds,
-    windowStartTime,
-    windowEndTime,
-    allTimeCost // 历史总费用（用于总费用限制）
+    cost: totalRatedCost,
+    realCost: totalRealCost,
+    formattedCost: CostCalculator.formatCost(totalRatedCost),
+    ...limitData
   }
 }
 
@@ -1277,6 +1476,7 @@ router.post('/api-keys', authenticateAdmin, async (req, res) => {
       openaiAccountId,
       bedrockAccountId,
       droidAccountId,
+      grokAccountId,
       permissions,
       concurrencyLimit,
       rateLimitWindow,
@@ -1294,6 +1494,9 @@ router.post('/api-keys', authenticateAdmin, async (req, res) => {
       activationUnit, // 新增：激活时间单位 (hours/days)
       expirationMode, // 新增：过期模式
       icon, // 新增：图标
+      serviceRates, // API Key 级别服务倍率
+      weeklyResetDay, // 周费用重置日 (1-7)
+      weeklyResetHour, // 周费用重置时 (0-23)
       enableOpenAIResponsesCodexAdaptation,
       enableOpenAIResponsesPayloadRules,
       openaiResponsesPayloadRules
@@ -1446,6 +1649,28 @@ router.post('/api-keys', authenticateAdmin, async (req, res) => {
       return res.status(400).json({ error: permissionsError })
     }
 
+    // 验证服务倍率
+    const serviceRatesError = validateServiceRates(serviceRates)
+    if (serviceRatesError) {
+      return res.status(400).json({ error: serviceRatesError })
+    }
+
+    // 验证周费用重置配置
+    if (weeklyResetDay !== undefined && weeklyResetDay !== null && weeklyResetDay !== '') {
+      const day = Number(weeklyResetDay)
+      if (!Number.isInteger(day) || day < 1 || day > 7) {
+        return res
+          .status(400)
+          .json({ error: 'Weekly reset day must be an integer from 1 (Mon) to 7 (Sun)' })
+      }
+    }
+    if (weeklyResetHour !== undefined && weeklyResetHour !== null && weeklyResetHour !== '') {
+      const hour = Number(weeklyResetHour)
+      if (!Number.isInteger(hour) || hour < 0 || hour > 23) {
+        return res.status(400).json({ error: 'Weekly reset hour must be an integer from 0 to 23' })
+      }
+    }
+
     const newKey = await apiKeyService.generateApiKey({
       name,
       description,
@@ -1457,6 +1682,7 @@ router.post('/api-keys', authenticateAdmin, async (req, res) => {
       openaiAccountId,
       bedrockAccountId,
       droidAccountId,
+      grokAccountId,
       permissions,
       concurrencyLimit,
       rateLimitWindow,
@@ -1474,6 +1700,15 @@ router.post('/api-keys', authenticateAdmin, async (req, res) => {
       activationUnit,
       expirationMode,
       icon,
+      serviceRates,
+      weeklyResetDay:
+        weeklyResetDay !== undefined && weeklyResetDay !== null && weeklyResetDay !== ''
+          ? Number(weeklyResetDay)
+          : 1,
+      weeklyResetHour:
+        weeklyResetHour !== undefined && weeklyResetHour !== null && weeklyResetHour !== ''
+          ? Number(weeklyResetHour)
+          : 0,
       enableOpenAIResponsesCodexAdaptation:
         enableOpenAIResponsesCodexAdaptation !== undefined
           ? enableOpenAIResponsesCodexAdaptation
@@ -1506,6 +1741,7 @@ router.post('/api-keys/batch', authenticateAdmin, async (req, res) => {
       openaiAccountId,
       bedrockAccountId,
       droidAccountId,
+      grokAccountId,
       permissions,
       concurrencyLimit,
       rateLimitWindow,
@@ -1522,7 +1758,8 @@ router.post('/api-keys/batch', authenticateAdmin, async (req, res) => {
       activationDays,
       activationUnit,
       expirationMode,
-      icon
+      icon,
+      serviceRates
     } = req.body
 
     // 输入验证
@@ -1546,6 +1783,12 @@ router.post('/api-keys/batch', authenticateAdmin, async (req, res) => {
       return res.status(400).json({ error: batchPermissionsError })
     }
 
+    // 验证服务倍率
+    const batchServiceRatesError = validateServiceRates(serviceRates)
+    if (batchServiceRatesError) {
+      return res.status(400).json({ error: batchServiceRatesError })
+    }
+
     // 生成批量API Keys
     const createdKeys = []
     const errors = []
@@ -1564,6 +1807,7 @@ router.post('/api-keys/batch', authenticateAdmin, async (req, res) => {
           openaiAccountId,
           bedrockAccountId,
           droidAccountId,
+          grokAccountId,
           permissions,
           concurrencyLimit,
           rateLimitWindow,
@@ -1580,7 +1824,8 @@ router.post('/api-keys/batch', authenticateAdmin, async (req, res) => {
           activationDays,
           activationUnit,
           expirationMode,
-          icon
+          icon,
+          serviceRates
         })
 
         // 保留原始 API Key 供返回
@@ -1654,6 +1899,14 @@ router.put('/api-keys/batch', authenticateAdmin, async (req, res) => {
       }
     }
 
+    // 验证服务倍率
+    if (updates.serviceRates !== undefined) {
+      const updateServiceRatesError = validateServiceRates(updates.serviceRates)
+      if (updateServiceRatesError) {
+        return res.status(400).json({ error: updateServiceRatesError })
+      }
+    }
+
     logger.info(
       `🔄 Admin batch editing ${keyIds.length} API keys with updates: ${JSON.stringify(updates)}`
     )
@@ -1722,6 +1975,21 @@ router.put('/api-keys/batch', authenticateAdmin, async (req, res) => {
         if (updates.enabled !== undefined) {
           finalUpdates.enabled = updates.enabled
         }
+        if (updates.serviceRates !== undefined) {
+          finalUpdates.serviceRates = updates.serviceRates
+        }
+        if (updates.weeklyResetDay !== undefined) {
+          const day = Number(updates.weeklyResetDay)
+          if (Number.isInteger(day) && day >= 1 && day <= 7) {
+            finalUpdates.weeklyResetDay = day
+          }
+        }
+        if (updates.weeklyResetHour !== undefined) {
+          const hour = Number(updates.weeklyResetHour)
+          if (Number.isInteger(hour) && hour >= 0 && hour <= 23) {
+            finalUpdates.weeklyResetHour = hour
+          }
+        }
 
         // 处理账户绑定
         if (updates.claudeAccountId !== undefined) {
@@ -1741,6 +2009,9 @@ router.put('/api-keys/batch', authenticateAdmin, async (req, res) => {
         }
         if (updates.droidAccountId !== undefined) {
           finalUpdates.droidAccountId = updates.droidAccountId || ''
+        }
+        if (updates.grokAccountId !== undefined) {
+          finalUpdates.grokAccountId = updates.grokAccountId || ''
         }
 
         // 处理标签操作
@@ -1777,8 +2048,24 @@ router.put('/api-keys/batch', authenticateAdmin, async (req, res) => {
 
         // 执行更新
         await apiKeyService.updateApiKey(keyId, finalUpdates)
+
+        // 重置配置变更后触发单 Key 回填
+        if (
+          finalUpdates.weeklyResetDay !== undefined ||
+          finalUpdates.weeklyResetHour !== undefined
+        ) {
+          setImmediate(async () => {
+            try {
+              const weeklyInitService = require('../../services/weeklyClaudeCostInitService')
+              await weeklyInitService.backfillSingleKey(keyId)
+            } catch (err) {
+              logger.error(`❌ 批量编辑回填单 Key 周费用失败 (${keyId})：`, err)
+            }
+          })
+        }
+
         results.successCount++
-        logger.success(`✅ Batch edit: API key ${keyId} updated successfully`)
+        logger.success(`Batch edit: API key ${keyId} updated successfully`)
       } catch (error) {
         results.failedCount++
         results.errors.push(`Failed to update key ${keyId}: ${error.message}`)
@@ -1829,6 +2116,7 @@ router.put('/api-keys/:keyId', authenticateAdmin, async (req, res) => {
       openaiAccountId,
       bedrockAccountId,
       droidAccountId,
+      grokAccountId,
       permissions,
       enableModelRestriction,
       restrictedModels,
@@ -1840,6 +2128,9 @@ router.put('/api-keys/:keyId', authenticateAdmin, async (req, res) => {
       weeklyOpusCostLimit,
       tags,
       ownerId, // 新增：所有者ID字段
+      serviceRates, // API Key 级别服务倍率
+      weeklyResetDay, // 周费用重置日 (1-7)
+      weeklyResetHour, // 周费用重置时 (0-23)
       enableOpenAIResponsesCodexAdaptation,
       enableOpenAIResponsesPayloadRules,
       openaiResponsesPayloadRules
@@ -1926,6 +2217,10 @@ router.put('/api-keys/:keyId', authenticateAdmin, async (req, res) => {
     if (droidAccountId !== undefined) {
       // 空字符串表示解绑，null或空字符串都设置为空字符串
       updates.droidAccountId = droidAccountId || ''
+    }
+
+    if (grokAccountId !== undefined) {
+      updates.grokAccountId = grokAccountId || ''
     }
 
     if (permissions !== undefined) {
@@ -2056,6 +2351,36 @@ router.put('/api-keys/:keyId', authenticateAdmin, async (req, res) => {
       updates.tags = tags
     }
 
+    // 处理服务倍率
+    if (serviceRates !== undefined) {
+      const singleServiceRatesError = validateServiceRates(serviceRates)
+      if (singleServiceRatesError) {
+        return res.status(400).json({ error: singleServiceRatesError })
+      }
+      updates.serviceRates = serviceRates
+    }
+
+    // 处理周费用重置配置
+    let resetConfigChanged = false
+    if (weeklyResetDay !== undefined && weeklyResetDay !== null && weeklyResetDay !== '') {
+      const day = Number(weeklyResetDay)
+      if (!Number.isInteger(day) || day < 1 || day > 7) {
+        return res
+          .status(400)
+          .json({ error: 'Weekly reset day must be an integer from 1 (Mon) to 7 (Sun)' })
+      }
+      updates.weeklyResetDay = day
+      resetConfigChanged = true
+    }
+    if (weeklyResetHour !== undefined && weeklyResetHour !== null && weeklyResetHour !== '') {
+      const hour = Number(weeklyResetHour)
+      if (!Number.isInteger(hour) || hour < 0 || hour > 23) {
+        return res.status(400).json({ error: 'Weekly reset hour must be an integer from 0 to 23' })
+      }
+      updates.weeklyResetHour = hour
+      resetConfigChanged = true
+    }
+
     // 处理活跃/禁用状态状态, 放在过期处理后，以确保后续增加禁用key功能
     if (isActive !== undefined) {
       if (typeof isActive !== 'boolean') {
@@ -2104,6 +2429,18 @@ router.put('/api-keys/:keyId', authenticateAdmin, async (req, res) => {
     }
 
     await apiKeyService.updateApiKey(keyId, updates)
+
+    // 重置配置变更后触发单 Key 回填
+    if (resetConfigChanged) {
+      setImmediate(async () => {
+        try {
+          const weeklyInitService = require('../../services/weeklyClaudeCostInitService')
+          await weeklyInitService.backfillSingleKey(keyId)
+        } catch (err) {
+          logger.error(`❌ 回填单 Key 周费用失败 (${keyId})：`, err)
+        }
+      })
+    }
 
     logger.success(`📝 Admin updated API key: ${keyId}`)
     return res.json({ success: true, message: 'API key updated successfully' })
@@ -2259,7 +2596,7 @@ router.delete('/api-keys/batch', authenticateAdmin, async (req, res) => {
         await apiKeyService.deleteApiKey(keyId)
         results.successCount++
 
-        logger.success(`✅ Batch delete: API key ${keyId} deleted successfully`)
+        logger.success(`Batch delete: API key ${keyId} deleted successfully`)
       } catch (error) {
         results.failedCount++
         results.errors.push({
@@ -2314,13 +2651,13 @@ router.delete('/api-keys/:keyId', authenticateAdmin, async (req, res) => {
 // 📋 获取已删除的API Keys
 router.get('/api-keys/deleted', authenticateAdmin, async (req, res) => {
   try {
-    const deletedApiKeys = await apiKeyService.getAllApiKeys(true) // Include deleted
-    const onlyDeleted = deletedApiKeys.filter((key) => key.isDeleted === 'true')
+    const deletedApiKeys = await apiKeyService.getAllApiKeysFast(true) // Include deleted
+    const onlyDeleted = deletedApiKeys.filter((key) => key.isDeleted === true)
 
     // Add additional metadata for deleted keys
     const enrichedKeys = onlyDeleted.map((key) => ({
       ...key,
-      isDeleted: key.isDeleted === 'true',
+      isDeleted: key.isDeleted === true,
       deletedAt: key.deletedAt,
       deletedBy: key.deletedBy,
       deletedByType: key.deletedByType,
@@ -2347,7 +2684,7 @@ router.post('/api-keys/:keyId/restore', authenticateAdmin, async (req, res) => {
     const result = await apiKeyService.restoreApiKey(keyId, adminUsername, 'admin')
 
     if (result.success) {
-      logger.success(`✅ Admin ${adminUsername} restored API key: ${keyId}`)
+      logger.success(`Admin ${adminUsername} restored API key: ${keyId}`)
       return res.json({
         success: true,
         message: 'API Key 已成功恢复',

@@ -5,7 +5,7 @@ const redis = require('../models/redis')
 const logger = require('../utils/logger')
 const config = require('../../config/config')
 const LRUCache = require('../utils/lruCache')
-const { getPrimaryPrefixedRedisKeys } = require('../utils/redisKeyFilter')
+const upstreamErrorHelper = require('../utils/upstreamErrorHelper')
 
 class ClaudeConsoleAccountService {
   constructor() {
@@ -130,6 +130,7 @@ class ClaudeConsoleAccountService {
     logger.debug(`[DEBUG] Account data to save: ${JSON.stringify(accountData, null, 2)}`)
 
     await client.hset(`${this.ACCOUNT_KEY_PREFIX}${accountId}`, accountData)
+    await redis.addToIndex('claude_console_account:index', accountId)
 
     // 濡傛灉鏄叡浜处鎴凤紝娣诲姞鍒板叡浜处鎴烽泦鍚?
     if (accountType === 'shared') {
@@ -165,97 +166,84 @@ class ClaudeConsoleAccountService {
   }
 
   // 馃搵 鑾峰彇鎵€鏈塁laude Console璐︽埛
-  async getAllAccounts(includeConcurrency = true) {
+  async getAllAccounts() {
     try {
       const client = redis.getClientSafe()
-      const keys = await getPrimaryPrefixedRedisKeys(client, this.ACCOUNT_KEY_PREFIX)
-      if (keys.length === 0) {
-        return []
-      }
+      const accountIds = await redis.getAllIdsByIndex(
+        'claude_console_account:index',
+        `${this.ACCOUNT_KEY_PREFIX}*`,
+        /^claude_console_account:(.+)$/
+      )
+      const keys = accountIds.map((id) => `${this.ACCOUNT_KEY_PREFIX}${id}`)
+      const accounts = []
+      const dataList = await redis.batchHgetallChunked(keys)
 
-      const pipeline = client.pipeline()
-      keys.forEach((key) => pipeline.hgetall(key))
-      const results = await pipeline.exec()
+      for (let i = 0; i < keys.length; i++) {
+        const key = keys[i]
+        const accountData = dataList[i]
+        if (accountData && Object.keys(accountData).length > 0) {
+          if (!accountData.id) {
+            logger.warn(`⚠️ 检测到缺少ID的Claude Console账户数据，执行清理: ${key}`)
+            await client.del(key)
+            continue
+          }
 
-      const accountDataList = []
-      for (let i = 0; i < results.length; i++) {
-        const [error, accountData] = results[i]
-        if (error || !accountData || Object.keys(accountData).length === 0) {
-          continue
-        }
+          // 获取限流状态信息
+          const rateLimitInfo = this._getRateLimitInfo(accountData)
 
-        if (!accountData.id) {
-          logger.warn(`⚠️ 检测到缺少ID的Claude Console账户数据，执行清理: ${keys[i]}`)
-          await client.del(keys[i])
-          continue
-        }
+          // 获取实时并发计数
+          const activeTaskCount = await redis.getConsoleAccountConcurrency(accountData.id)
 
-        accountDataList.push(accountData)
-      }
+          accounts.push({
+            id: accountData.id,
+            platform: accountData.platform,
+            name: accountData.name,
+            description: accountData.description,
+            apiUrl: accountData.apiUrl,
+            priority: parseInt(accountData.priority) || 50,
+            supportedModels: JSON.parse(accountData.supportedModels || '[]'),
+            userAgent: accountData.userAgent,
+            rateLimitDuration: Number.isNaN(parseInt(accountData.rateLimitDuration))
+              ? 60
+              : parseInt(accountData.rateLimitDuration),
+            isActive: accountData.isActive === 'true',
+            proxy: accountData.proxy ? JSON.parse(accountData.proxy) : null,
+            accountType: accountData.accountType || 'shared',
+            createdAt: accountData.createdAt,
+            lastUsedAt: accountData.lastUsedAt,
+            status: accountData.status || 'active',
+            errorMessage: accountData.errorMessage,
+            rateLimitInfo,
+            schedulable: accountData.schedulable !== 'false', // 默认为true，只有明确设置为false才不可调度
 
-      const activeTaskCountMap = new Map()
-      if (includeConcurrency && accountDataList.length > 0) {
-        const concurrencyResults = await Promise.all(
-          accountDataList.map(async (accountData) => {
-            try {
-              const count = await redis.getConsoleAccountConcurrency(accountData.id)
-              return [accountData.id, count]
-            } catch {
-              return [accountData.id, 0]
-            }
+            // ✅ 前端显示订阅过期时间（业务字段）
+            expiresAt: accountData.subscriptionExpiresAt || null,
+
+            // 额度管理相关
+            dailyQuota: parseFloat(accountData.dailyQuota || '0'),
+            dailyUsage: parseFloat(accountData.dailyUsage || '0'),
+            lastResetDate: accountData.lastResetDate || '',
+            quotaResetTime: accountData.quotaResetTime || '00:00',
+            quotaStoppedAt: accountData.quotaStoppedAt || null,
+
+            // 并发控制相关
+            maxConcurrentTasks: parseInt(accountData.maxConcurrentTasks) || 0,
+            activeTaskCount,
+            disableAutoProtection: accountData.disableAutoProtection === 'true',
+            // 拦截预热请求
+            interceptWarmup: accountData.interceptWarmup === 'true'
           })
-        )
-
-        for (const [accountId, count] of concurrencyResults) {
-          activeTaskCountMap.set(accountId, count)
         }
       }
 
-      return accountDataList.map((accountData) => {
-        const rateLimitInfo = this._getRateLimitInfo(accountData)
-        const activeTaskCount = includeConcurrency ? activeTaskCountMap.get(accountData.id) || 0 : 0
-
-        return {
-          id: accountData.id,
-          platform: accountData.platform,
-          name: accountData.name,
-          description: accountData.description,
-          apiUrl: accountData.apiUrl,
-          priority: parseInt(accountData.priority) || 50,
-          supportedModels: JSON.parse(accountData.supportedModels || '[]'),
-          userAgent: accountData.userAgent,
-          rateLimitDuration: Number.isNaN(parseInt(accountData.rateLimitDuration))
-            ? 60
-            : parseInt(accountData.rateLimitDuration),
-          isActive: accountData.isActive === 'true',
-          proxy: accountData.proxy ? JSON.parse(accountData.proxy) : null,
-          accountType: accountData.accountType || 'shared',
-          createdAt: accountData.createdAt,
-          lastUsedAt: accountData.lastUsedAt,
-          status: accountData.status || 'active',
-          errorMessage: accountData.errorMessage,
-          rateLimitInfo,
-          schedulable: accountData.schedulable !== 'false',
-
-          expiresAt: accountData.subscriptionExpiresAt || null,
-
-          dailyQuota: parseFloat(accountData.dailyQuota || '0'),
-          dailyUsage: parseFloat(accountData.dailyUsage || '0'),
-          lastResetDate: accountData.lastResetDate || '',
-          quotaResetTime: accountData.quotaResetTime || '00:00',
-          quotaStoppedAt: accountData.quotaStoppedAt || null,
-
-          maxConcurrentTasks: parseInt(accountData.maxConcurrentTasks) || 0,
-          activeTaskCount,
-          disableAutoProtection: accountData.disableAutoProtection === 'true',
-          interceptWarmup: accountData.interceptWarmup === 'true'
-        }
-      })
+      return accounts
     } catch (error) {
       logger.error('❌ Failed to get Claude Console accounts:', error)
       throw error
     }
   }
+
+  // 🔍 获取单个账户（内部使用，包含敏感信息）
   async getAccount(accountId) {
     const client = redis.getClientSafe()
     logger.debug(`[DEBUG] Getting account data for ID: ${accountId}`)
@@ -470,6 +458,7 @@ class ClaudeConsoleAccountService {
 
       // 浠嶳edis鍒犻櫎
       await client.del(`${this.ACCOUNT_KEY_PREFIX}${accountId}`)
+      await redis.removeFromIndex('claude_console_account:index', accountId)
 
       // 浠庡叡浜处鎴烽泦鍚堜腑绉婚櫎
       if (account.accountType === 'shared') {
@@ -495,7 +484,18 @@ class ClaudeConsoleAccountService {
         throw new Error('Account not found')
       }
 
-      // 濡傛灉闄愭祦鏃堕棿璁剧疆涓?0锛岃〃绀轰笉鍚敤闄愭祦鏈哄埗锛岀洿鎺ヨ繑鍥?
+      // disableAutoProtection 检查
+      if (account.disableAutoProtection === true || account.disableAutoProtection === 'true') {
+        logger.info(
+          `🛡️ Account ${accountId} has auto-protection disabled, skipping markAccountRateLimited`
+        )
+        upstreamErrorHelper
+          .recordErrorHistory(accountId, 'claude-console', 429, 'rate_limit')
+          .catch(() => {})
+        return { success: true, skipped: true }
+      }
+
+      // 如果限流时间设置为 0，表示不启用限流机制，直接返回
       if (account.rateLimitDuration === 0) {
         logger.info(
           `鈩癸笍 Claude Console account ${account.name} (${accountId}) has rate limiting disabled, skipping rate limit`
@@ -600,7 +600,7 @@ class ClaudeConsoleAccountService {
           }
 
           await client.hset(accountKey, updateData)
-          logger.success(`鉁?Rate limit removed and account re-enabled: ${accountId}`)
+          logger.success(`Rate limit removed and account re-enabled: ${accountId}`)
         }
       } else {
         if (await client.hdel(accountKey, 'rateLimitAutoStopped')) {
@@ -608,7 +608,7 @@ class ClaudeConsoleAccountService {
             `鈩癸笍 Removed stale auto-stop flag for Claude Console account ${accountId} during rate limit recovery`
           )
         }
-        logger.success(`鉁?Rate limit removed for Claude Console account: ${accountId}`)
+        logger.success(`Rate limit removed for Claude Console account: ${accountId}`)
       }
 
       return { success: true }
@@ -728,6 +728,17 @@ class ClaudeConsoleAccountService {
         throw new Error('Account not found')
       }
 
+      // disableAutoProtection 检查
+      if (account.disableAutoProtection === true || account.disableAutoProtection === 'true') {
+        logger.info(
+          `🛡️ Account ${accountId} has auto-protection disabled, skipping markAccountUnauthorized`
+        )
+        upstreamErrorHelper
+          .recordErrorHistory(accountId, 'claude-console', 401, 'auth_error')
+          .catch(() => {})
+        return { success: true, skipped: true }
+      }
+
       const updates = {
         schedulable: 'false',
         status: 'unauthorized',
@@ -772,6 +783,17 @@ class ClaudeConsoleAccountService {
 
       if (!account) {
         throw new Error('Account not found')
+      }
+
+      // disableAutoProtection 检查
+      if (account.disableAutoProtection === true || account.disableAutoProtection === 'true') {
+        logger.info(
+          `🛡️ Account ${accountId} has auto-protection disabled, skipping markConsoleAccountBlocked`
+        )
+        upstreamErrorHelper
+          .recordErrorHistory(accountId, 'claude-console', 403, 'server_error')
+          .catch(() => {})
+        return { success: true, skipped: true }
       }
 
       const blockedMinutes = this._getBlockedHandlingMinutes()
@@ -881,7 +903,7 @@ class ClaudeConsoleAccountService {
           }
 
           await client.hset(accountKey, updateData)
-          logger.success(`鉁?Blocked status removed and account re-enabled: ${accountId}`)
+          logger.success(`Blocked status removed and account re-enabled: ${accountId}`)
         }
       } else {
         if (await client.hdel(accountKey, 'blockedAutoStopped')) {
@@ -889,7 +911,7 @@ class ClaudeConsoleAccountService {
             `鈩癸笍 Removed stale auto-stop flag for Claude Console account ${accountId} during blocked status recovery`
           )
         }
-        logger.success(`鉁?Blocked status removed for Claude Console account: ${accountId}`)
+        logger.success(`Blocked status removed for Claude Console account: ${accountId}`)
       }
 
       return { success: true }
@@ -951,6 +973,17 @@ class ClaudeConsoleAccountService {
         throw new Error('Account not found')
       }
 
+      // disableAutoProtection 检查
+      if (account.disableAutoProtection === true || account.disableAutoProtection === 'true') {
+        logger.info(
+          `🛡️ Account ${accountId} has auto-protection disabled, skipping markAccountOverloaded`
+        )
+        upstreamErrorHelper
+          .recordErrorHistory(accountId, 'claude-console', 529, 'overload')
+          .catch(() => {})
+        return { success: true, skipped: true }
+      }
+
       const updates = {
         overloadedAt: new Date().toISOString(),
         overloadStatus: 'overloaded',
@@ -992,7 +1025,7 @@ class ClaudeConsoleAccountService {
 
       await client.hdel(`${this.ACCOUNT_KEY_PREFIX}${accountId}`, 'overloadedAt', 'overloadStatus')
 
-      logger.success(`鉁?Overload status removed for Claude Console account: ${accountId}`)
+      logger.success(`Overload status removed for Claude Console account: ${accountId}`)
       return { success: true }
     } catch (error) {
       logger.error(
@@ -1316,8 +1349,8 @@ class ClaudeConsoleAccountService {
         return
       }
 
-      // 妫€鏌ユ槸鍚﹀凡缁忓洜棰濆害鍋滅敤锛堥伩鍏嶉噸澶嶆搷浣滐級
-      if (!accountData.isActive && accountData.quotaStoppedAt) {
+      // 检查是否已经因额度停用（避免重复操作）
+      if (accountData.quotaStoppedAt) {
         return
       }
 
@@ -1333,21 +1366,14 @@ class ClaudeConsoleAccountService {
           return // 宸茬粡琚叾浠栬繘绋嬪鐞?
         }
 
-        // 瓒呰繃棰濆害锛屽仠鐢ㄨ处鎴?
+        // 超过额度，停止调度但保持账户状态正常
+        // 不修改 isActive 和 status，只用独立字段标记配额超限
         const updates = {
-          isActive: false,
           quotaStoppedAt: new Date().toISOString(),
           errorMessage: `Daily quota exceeded: $${currentDailyCost.toFixed(2)} / $${dailyQuota.toFixed(2)}`,
           schedulable: false, // 鍋滄璋冨害
           // 浣跨敤鐙珛鐨勯搴﹁秴闄愯嚜鍔ㄥ仠姝㈡爣璁?
           quotaAutoStopped: 'true'
-        }
-
-        // 鍙湁褰撳墠鐘舵€佹槸active鏃舵墠鏀逛负quota_exceeded
-        // 濡傛灉鏄痳ate_limited绛夊叾浠栫姸鎬侊紝淇濇寔鍘熺姸鎬佷笉鍙?
-        const currentStatus = await client.hget(accountKey, 'status')
-        if (currentStatus === 'active') {
-          updates.status = 'quota_exceeded'
         }
 
         await this.updateAccount(accountId, updates)
@@ -1393,15 +1419,10 @@ class ClaudeConsoleAccountService {
         lastResetDate: today
       }
 
-      // 濡傛灉璐︽埛鏄洜涓鸿秴棰濊鍋滅敤鐨勶紝鎭㈠璐︽埛
-      // 娉ㄦ剰锛氱姸鎬佸彲鑳芥槸 quota_exceeded 鎴?rate_limited锛堝鏋?29閿欒鏃朵篃瓒呴浜嗭級
-      if (
-        accountData.quotaStoppedAt &&
-        accountData.isActive === false &&
-        (accountData.status === 'quota_exceeded' || accountData.status === 'rate_limited')
-      ) {
-        updates.isActive = true
-        updates.status = 'active'
+      // 如果账户因配额超限被停用，恢复账户
+      // 新逻辑：不再依赖 isActive === false 和 status 判断
+      // 只要有 quotaStoppedAt 就说明是因配额超限被停止的
+      if (accountData.quotaStoppedAt) {
         updates.errorMessage = ''
         updates.quotaStoppedAt = ''
 
@@ -1411,16 +1432,7 @@ class ClaudeConsoleAccountService {
           updates.quotaAutoStopped = ''
         }
 
-        // 濡傛灉鏄痳ate_limited鐘舵€侊紝涔熸竻闄ら檺娴佺浉鍏冲瓧娈?
-        if (accountData.status === 'rate_limited') {
-          const client = redis.getClientSafe()
-          const accountKey = `${this.ACCOUNT_KEY_PREFIX}${accountId}`
-          await client.hdel(accountKey, 'rateLimitedAt', 'rateLimitStatus', 'rateLimitAutoStopped')
-        }
-
-        logger.info(
-          `鉁?Restored account ${accountId} after daily reset (was ${accountData.status})`
-        )
+        logger.info(`✅ Restored account ${accountId} after daily quota reset`)
       }
 
       await this.updateAccount(accountId, updates)
@@ -1447,7 +1459,7 @@ class ClaudeConsoleAccountService {
         }
       }
 
-      logger.success(`鉁?Reset daily usage for ${resetCount} Claude Console accounts`)
+      logger.success(`Reset daily usage for ${resetCount} Claude Console accounts`)
     } catch (error) {
       logger.error('Failed to reset all daily usage:', error)
     }
@@ -1520,7 +1532,10 @@ class ClaudeConsoleAccountService {
       await client.hset(accountKey, updates)
       await client.hdel(accountKey, ...fieldsToDelete)
 
-      logger.success(`鉁?Reset all error status for Claude Console account ${accountId}`)
+      logger.success(`Reset all error status for Claude Console account ${accountId}`)
+
+      // 清除临时不可用状态
+      await upstreamErrorHelper.clearTempUnavailable(accountId, 'claude-console').catch(() => {})
 
       // 鍙戦€?Webhook 閫氱煡
       try {

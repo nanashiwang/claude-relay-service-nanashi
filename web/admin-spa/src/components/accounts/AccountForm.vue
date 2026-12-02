@@ -71,7 +71,7 @@
               <!-- 平台分组选择器 -->
               <div class="space-y-3">
                 <!-- 分组选择器 -->
-                <div class="grid grid-cols-2 gap-2 sm:grid-cols-4">
+                <div class="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-5">
                   <!-- Claude 分组 -->
                   <div
                     class="group relative cursor-pointer overflow-hidden rounded-lg border-2 transition-all duration-200"
@@ -202,6 +202,37 @@
                         Droid
                       </h4>
                       <p class="text-xs text-gray-600 dark:text-gray-400">Claude Droid</p>
+                    </div>
+                  </div>
+
+                  <!-- Grok 分组 -->
+                  <div
+                    class="group relative cursor-pointer overflow-hidden rounded-lg border-2 transition-all duration-200"
+                    :class="[
+                      platformGroup === 'grok'
+                        ? 'border-zinc-800 bg-gradient-to-br from-zinc-50 to-neutral-100 shadow-md dark:from-zinc-900/40 dark:to-neutral-900/40'
+                        : 'border-gray-200 bg-white hover:border-zinc-400 hover:shadow dark:border-gray-700 dark:bg-gray-800 dark:hover:border-zinc-500'
+                    ]"
+                    @click="selectPlatformGroup('grok')"
+                  >
+                    <div class="p-3">
+                      <div class="flex items-center justify-between">
+                        <div
+                          class="flex h-8 w-8 items-center justify-center rounded-md bg-gradient-to-br from-zinc-800 to-black"
+                        >
+                          <i class="fas fa-bolt text-sm text-white"></i>
+                        </div>
+                        <div
+                          v-if="platformGroup === 'grok'"
+                          class="flex h-5 w-5 items-center justify-center rounded-full bg-zinc-800"
+                        >
+                          <i class="fas fa-check text-xs text-white"></i>
+                        </div>
+                      </div>
+                      <h4 class="mt-2 text-sm font-semibold text-gray-900 dark:text-gray-100">
+                        Grok
+                      </h4>
+                      <p class="text-xs text-gray-600 dark:text-gray-400">xAI</p>
                     </div>
                   </div>
                 </div>
@@ -540,6 +571,37 @@
                       </label>
                     </template>
 
+                    <!-- Grok 子选项 -->
+                    <template v-if="platformGroup === 'grok'">
+                      <label
+                        class="group relative flex cursor-pointer items-center rounded-md border p-2 transition-all"
+                        :class="[
+                          form.platform === 'grok'
+                            ? 'border-zinc-800 bg-zinc-50 dark:border-zinc-400 dark:bg-zinc-900/30'
+                            : 'border-gray-300 bg-white hover:border-zinc-500 hover:bg-zinc-50/50 dark:border-gray-600 dark:bg-gray-700 dark:hover:border-zinc-400 dark:hover:bg-zinc-900/20'
+                        ]"
+                      >
+                        <input v-model="form.platform" class="sr-only" type="radio" value="grok" />
+                        <div class="flex items-center gap-2">
+                          <i class="fas fa-bolt text-sm text-zinc-800 dark:text-zinc-300"></i>
+                          <div>
+                            <span class="block text-xs font-medium text-gray-900 dark:text-gray-100"
+                              >Grok / xAI</span
+                            >
+                            <span class="text-xs text-gray-500 dark:text-gray-400"
+                              >OAuth / 官方 API / 自定义中转</span
+                            >
+                          </div>
+                        </div>
+                        <div
+                          v-if="form.platform === 'grok'"
+                          class="absolute right-1 top-1 flex h-4 w-4 items-center justify-center rounded-full bg-zinc-800"
+                        >
+                          <i class="fas fa-check text-xs text-white"></i>
+                        </div>
+                      </label>
+                    </template>
+
                     <!-- Droid 子选项 -->
                     <template v-if="platformGroup === 'droid'">
                       <label
@@ -596,7 +658,13 @@
                     value="oauth"
                   />
                   <span class="text-sm text-gray-700 dark:text-gray-300">
-                    OAuth 授权<span v-if="form.platform === 'claude' || form.platform === 'openai'">
+                    OAuth 授权<span
+                      v-if="
+                        form.platform === 'claude' ||
+                        form.platform === 'openai' ||
+                        form.platform === 'grok'
+                      "
+                    >
                       (用量可视化)</span
                     >
                   </span>
@@ -630,6 +698,17 @@
                   />
                   <span class="text-sm text-gray-700 dark:text-gray-300"
                     >使用 API Key (支持多个)</span
+                  >
+                </label>
+                <label v-if="form.platform === 'grok'" class="flex cursor-pointer items-center">
+                  <input
+                    v-model="form.addType"
+                    class="mr-2 text-blue-600 focus:ring-blue-500 dark:border-gray-600 dark:bg-gray-700"
+                    type="radio"
+                    value="apikey"
+                  />
+                  <span class="text-sm text-gray-700 dark:text-gray-300"
+                    >官方 API Key / 自定义中转</span
                   >
                 </label>
               </div>
@@ -852,41 +931,194 @@
             </div>
 
             <!-- Bedrock 特定字段 -->
-            <div v-if="form.platform === 'bedrock' && !isEdit" class="space-y-4">
+            <div v-if="form.platform === 'bedrock'" class="space-y-4">
+              <!-- 凭证类型选择器 -->
               <div>
                 <label class="mb-3 block text-sm font-semibold text-gray-700 dark:text-gray-300"
-                  >AWS 访问密钥 ID *</label
+                  >凭证类型 *</label
                 >
-                <input
-                  v-model="form.accessKeyId"
-                  class="form-input w-full border-gray-300 dark:border-gray-600 dark:bg-gray-700 dark:text-gray-200 dark:placeholder-gray-400"
-                  :class="{ 'border-red-500': errors.accessKeyId }"
-                  placeholder="请输入 AWS Access Key ID"
-                  required
-                  type="text"
-                />
-                <p v-if="errors.accessKeyId" class="mt-1 text-xs text-red-500">
-                  {{ errors.accessKeyId }}
-                </p>
+                <div v-if="!isEdit" class="flex gap-4">
+                  <label class="flex cursor-pointer items-center">
+                    <input
+                      v-model="form.credentialType"
+                      class="mr-2 text-blue-600 focus:ring-blue-500 dark:border-gray-600 dark:bg-gray-700"
+                      type="radio"
+                      value="access_key"
+                    />
+                    <span class="text-sm text-gray-700 dark:text-gray-300"
+                      >AWS Access Key（访问密钥）</span
+                    >
+                  </label>
+                  <label class="flex cursor-pointer items-center">
+                    <input
+                      v-model="form.credentialType"
+                      class="mr-2 text-blue-600 focus:ring-blue-500 dark:border-gray-600 dark:bg-gray-700"
+                      type="radio"
+                      value="bearer_token"
+                    />
+                    <span class="text-sm text-gray-700 dark:text-gray-300"
+                      >Bearer Token（长期令牌）</span
+                    >
+                  </label>
+                </div>
+                <div v-else class="flex gap-4">
+                  <label class="flex items-center opacity-60">
+                    <input
+                      v-model="form.credentialType"
+                      class="mr-2 text-blue-600 focus:ring-blue-500 dark:border-gray-600 dark:bg-gray-700"
+                      disabled
+                      type="radio"
+                      value="access_key"
+                    />
+                    <span class="text-sm text-gray-700 dark:text-gray-300"
+                      >AWS Access Key（访问密钥）</span
+                    >
+                  </label>
+                  <label class="flex items-center opacity-60">
+                    <input
+                      v-model="form.credentialType"
+                      class="mr-2 text-blue-600 focus:ring-blue-500 dark:border-gray-600 dark:bg-gray-700"
+                      disabled
+                      type="radio"
+                      value="bearer_token"
+                    />
+                    <span class="text-sm text-gray-700 dark:text-gray-300"
+                      >Bearer Token（长期令牌）</span
+                    >
+                  </label>
+                </div>
+                <div
+                  class="mt-2 rounded-lg border border-blue-200 bg-blue-50 p-3 dark:border-blue-700 dark:bg-blue-900/30"
+                >
+                  <div class="flex items-start gap-2">
+                    <i class="fas fa-info-circle mt-0.5 text-blue-600 dark:text-blue-400" />
+                    <div class="text-xs text-blue-700 dark:text-blue-300">
+                      <p v-if="form.credentialType === 'access_key'" class="font-medium">
+                        使用 AWS Access Key ID 和 Secret Access Key 进行身份验证（支持临时凭证）
+                      </p>
+                      <p v-else class="font-medium">
+                        使用 AWS Bedrock API Keys 生成的 Bearer Token
+                        进行身份验证，更简单、权限范围更小
+                      </p>
+                      <p v-if="isEdit" class="mt-1 text-xs italic">
+                        💡 编辑模式下凭证类型不可更改，如需切换类型请重新创建账户
+                      </p>
+                    </div>
+                  </div>
+                </div>
               </div>
 
-              <div>
+              <!-- AWS Access Key 字段（仅在 access_key 模式下显示）-->
+              <div v-if="form.credentialType === 'access_key'">
+                <div>
+                  <label class="mb-3 block text-sm font-semibold text-gray-700 dark:text-gray-300"
+                    >AWS 访问密钥 ID {{ isEdit ? '' : '*' }}</label
+                  >
+                  <input
+                    v-model="form.accessKeyId"
+                    class="form-input w-full border-gray-300 dark:border-gray-600 dark:bg-gray-700 dark:text-gray-200 dark:placeholder-gray-400"
+                    :class="{ 'border-red-500': errors.accessKeyId }"
+                    :placeholder="isEdit ? '留空则保持原有凭证不变' : '请输入 AWS Access Key ID'"
+                    :required="!isEdit"
+                    type="text"
+                  />
+                  <p v-if="errors.accessKeyId" class="mt-1 text-xs text-red-500">
+                    {{ errors.accessKeyId }}
+                  </p>
+                  <p v-if="isEdit" class="mt-1 text-xs text-gray-500 dark:text-gray-400">
+                    💡 编辑模式下，留空则保持原有 Access Key ID 不变
+                  </p>
+                </div>
+
+                <div>
+                  <label class="mb-3 block text-sm font-semibold text-gray-700 dark:text-gray-300"
+                    >AWS 秘密访问密钥 {{ isEdit ? '' : '*' }}</label
+                  >
+                  <input
+                    v-model="form.secretAccessKey"
+                    class="form-input w-full border-gray-300 dark:border-gray-600 dark:bg-gray-700 dark:text-gray-200 dark:placeholder-gray-400"
+                    :class="{ 'border-red-500': errors.secretAccessKey }"
+                    :placeholder="
+                      isEdit ? '留空则保持原有凭证不变' : '请输入 AWS Secret Access Key'
+                    "
+                    :required="!isEdit"
+                    type="password"
+                  />
+                  <p v-if="errors.secretAccessKey" class="mt-1 text-xs text-red-500">
+                    {{ errors.secretAccessKey }}
+                  </p>
+                  <p v-if="isEdit" class="mt-1 text-xs text-gray-500 dark:text-gray-400">
+                    💡 编辑模式下，留空则保持原有 Secret Access Key 不变
+                  </p>
+                </div>
+
+                <div>
+                  <label class="mb-3 block text-sm font-semibold text-gray-700 dark:text-gray-300"
+                    >会话令牌 (可选)</label
+                  >
+                  <input
+                    v-model="form.sessionToken"
+                    class="form-input w-full border-gray-300 dark:border-gray-600 dark:bg-gray-700 dark:text-gray-200 dark:placeholder-gray-400"
+                    :placeholder="
+                      isEdit
+                        ? '留空则保持原有 Session Token 不变'
+                        : '如果使用临时凭证，请输入会话令牌'
+                    "
+                    type="password"
+                  />
+                  <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">
+                    仅在使用临时 AWS 凭证时需要填写
+                  </p>
+                </div>
+              </div>
+
+              <!-- Bearer Token 字段（仅在 bearer_token 模式下显示）-->
+              <div v-if="form.credentialType === 'bearer_token'">
                 <label class="mb-3 block text-sm font-semibold text-gray-700 dark:text-gray-300"
-                  >AWS 秘密访问密钥 *</label
+                  >Bearer Token {{ isEdit ? '' : '*' }}</label
                 >
                 <input
-                  v-model="form.secretAccessKey"
+                  v-model="form.bearerToken"
                   class="form-input w-full border-gray-300 dark:border-gray-600 dark:bg-gray-700 dark:text-gray-200 dark:placeholder-gray-400"
-                  :class="{ 'border-red-500': errors.secretAccessKey }"
-                  placeholder="请输入 AWS Secret Access Key"
-                  required
+                  :class="{ 'border-red-500': errors.bearerToken }"
+                  :placeholder="
+                    isEdit ? '留空则保持原有 Bearer Token 不变' : '请输入 AWS Bearer Token'
+                  "
+                  :required="!isEdit"
                   type="password"
                 />
-                <p v-if="errors.secretAccessKey" class="mt-1 text-xs text-red-500">
-                  {{ errors.secretAccessKey }}
+                <p v-if="errors.bearerToken" class="mt-1 text-xs text-red-500">
+                  {{ errors.bearerToken }}
                 </p>
+                <p v-if="isEdit" class="mt-1 text-xs text-gray-500 dark:text-gray-400">
+                  💡 编辑模式下，留空则保持原有 Bearer Token 不变
+                </p>
+                <div
+                  class="mt-2 rounded-lg border border-green-200 bg-green-50 p-3 dark:border-green-700 dark:bg-green-900/30"
+                >
+                  <div class="flex items-start gap-2">
+                    <i class="fas fa-key mt-0.5 text-green-600 dark:text-green-400" />
+                    <div class="text-xs text-green-700 dark:text-green-300">
+                      <p class="mb-1 font-medium">Bearer Token 说明：</p>
+                      <ul class="list-inside list-disc space-y-1 text-xs">
+                        <li>输入 AWS Bedrock API Keys 生成的 Bearer Token</li>
+                        <li>Bearer Token 仅限 Bedrock 服务访问，权限范围更小</li>
+                        <li>相比 Access Key 更简单，无需 Secret Key</li>
+                        <li>
+                          参考：<a
+                            class="text-green-600 underline dark:text-green-400"
+                            href="https://aws.amazon.com/cn/blogs/machine-learning/accelerate-ai-development-with-amazon-bedrock-api-keys/"
+                            target="_blank"
+                            >AWS 官方文档</a
+                          >
+                        </li>
+                      </ul>
+                    </div>
+                  </div>
+                </div>
               </div>
 
+              <!-- AWS 区域（两种凭证类型都需要）-->
               <div>
                 <label class="mb-3 block text-sm font-semibold text-gray-700 dark:text-gray-300"
                   >AWS 区域 *</label
@@ -902,10 +1134,12 @@
                 <p v-if="errors.region" class="mt-1 text-xs text-red-500">
                   {{ errors.region }}
                 </p>
-                <div class="mt-2 rounded-lg border border-blue-200 bg-blue-50 p-3">
+                <div
+                  class="mt-2 rounded-lg border border-blue-200 bg-blue-50 p-3 dark:border-blue-700 dark:bg-blue-900/30"
+                >
                   <div class="flex items-start gap-2">
-                    <i class="fas fa-info-circle mt-0.5 text-blue-600" />
-                    <div class="text-xs text-blue-700">
+                    <i class="fas fa-info-circle mt-0.5 text-blue-600 dark:text-blue-400" />
+                    <div class="text-xs text-blue-700 dark:text-blue-300">
                       <p class="mb-1 font-medium">常用 AWS 区域参考：</p>
                       <div class="grid grid-cols-2 gap-1 text-xs">
                         <span>• us-east-1 (美国东部)</span>
@@ -915,25 +1149,12 @@
                         <span>• ap-northeast-1 (东京)</span>
                         <span>• eu-central-1 (法兰克福)</span>
                       </div>
-                      <p class="mt-2 text-blue-600">💡 请输入完整的区域代码，如 us-east-1</p>
+                      <p class="mt-2 text-blue-600 dark:text-blue-400">
+                        💡 请输入完整的区域代码，如 us-east-1
+                      </p>
                     </div>
                   </div>
                 </div>
-              </div>
-
-              <div>
-                <label class="mb-3 block text-sm font-semibold text-gray-700 dark:text-gray-300"
-                  >会话令牌 (可选)</label
-                >
-                <input
-                  v-model="form.sessionToken"
-                  class="form-input w-full border-gray-300 dark:border-gray-600 dark:bg-gray-700 dark:text-gray-200 dark:placeholder-gray-400"
-                  placeholder="如果使用临时凭证，请输入会话令牌"
-                  type="password"
-                />
-                <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">
-                  仅在使用临时 AWS 凭证时需要填写
-                </p>
               </div>
 
               <div>
@@ -1347,6 +1568,13 @@
                   <!-- 快捷添加按钮 -->
                   <div class="mt-3 flex flex-wrap gap-2">
                     <button
+                      class="rounded-lg bg-violet-100 px-3 py-1 text-xs text-violet-700 transition-colors hover:bg-violet-200 dark:bg-violet-900/30 dark:text-violet-400 dark:hover:bg-violet-900/50"
+                      type="button"
+                      @click="addPresetMapping('claude-opus-4-6', 'claude-opus-4-6')"
+                    >
+                      + Opus 4.6
+                    </button>
+                    <button
                       class="rounded-lg bg-blue-100 px-3 py-1 text-xs text-blue-700 transition-colors hover:bg-blue-200 dark:bg-blue-900/30 dark:text-blue-400 dark:hover:bg-blue-900/50"
                       type="button"
                       @click="
@@ -1465,7 +1693,7 @@
               </div>
 
               <!-- 上游错误处理 -->
-              <div v-if="form.platform === 'claude-console'">
+              <div v-if="autoProtectionPlatforms.includes(form.platform)">
                 <label class="mb-3 block text-sm font-semibold text-gray-700 dark:text-gray-300"
                   >上游错误处理</label
                 >
@@ -1483,6 +1711,13 @@
                   勾选后遇到 401/400/429/529 等上游错误仅记录日志并透传，不自动禁用或限流
                 </p>
               </div>
+
+              <TempUnavailablePolicyFields
+                v-if="form.platform === 'claude'"
+                v-model:disable-temp-unavailable="form.disableTempUnavailable"
+                v-model:temp-unavailable-503-ttl-seconds="form.tempUnavailable503TtlSeconds"
+                v-model:temp-unavailable-5xx-ttl-seconds="form.tempUnavailable5xxTtlSeconds"
+              />
             </div>
 
             <!-- OpenAI-Responses 特定字段 -->
@@ -1562,6 +1797,23 @@
                 </p>
               </div>
 
+              <div>
+                <label class="mb-3 block text-sm font-semibold text-gray-700 dark:text-gray-300"
+                  >Provider 端点类型</label
+                >
+                <select
+                  v-model="form.providerEndpoint"
+                  class="form-input w-full border-gray-300 dark:border-gray-600 dark:bg-gray-700 dark:text-gray-200"
+                >
+                  <option value="responses">Responses（推荐）</option>
+                  <option value="auto">自动（保持原始路径）</option>
+                </select>
+                <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">
+                  指定 Provider 支持的端点类型。Responses 会将所有请求路由到（包括来自
+                  /v1/chat/completions 的请求会自动转换）；自动则保持客户端请求的原始路径
+                </p>
+              </div>
+
               <!-- 限流时长字段 - 隐藏不显示，使用默认值60 -->
               <input v-model.number="form.rateLimitDuration" type="hidden" value="60" />
             </div>
@@ -1584,24 +1836,26 @@
                   {{ errors.baseUrl }}
                 </p>
                 <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">
-                  填写 API 基础地址，必须以
-                  <code class="rounded bg-gray-100 px-1 dark:bg-gray-600">/models</code>
-                  结尾。系统会自动拼接
+                  支持三种格式，系统自动识别：
+                </p>
+                <p class="mt-0.5 text-xs text-gray-400 dark:text-gray-500">
+                  以 /models 结尾:
                   <code class="rounded bg-gray-100 px-1 dark:bg-gray-600"
-                    >/{model}:generateContent</code
+                    >https://proxy.com/v1beta/models</code
                   >
                 </p>
                 <p class="mt-0.5 text-xs text-gray-400 dark:text-gray-500">
-                  官方:
+                  模板模式:
                   <code class="rounded bg-gray-100 px-1 dark:bg-gray-600"
-                    >https://generativelanguage.googleapis.com/v1beta/models</code
+                    >https://proxy.com/api/{model}:{action}</code
                   >
                 </p>
                 <p class="mt-0.5 text-xs text-gray-400 dark:text-gray-500">
-                  上游为 CRS:
+                  域名:
                   <code class="rounded bg-gray-100 px-1 dark:bg-gray-600"
-                    >https://your-crs.com/gemini/v1beta/models</code
+                    >https://generativelanguage.googleapis.com</code
                   >
+                  (自动拼接 /v1beta/models)
                 </p>
               </div>
 
@@ -1911,6 +2165,13 @@
                   >
                     请输入有效的 Droid Access Token，并同时提供 Refresh Token 以支持自动刷新。
                   </p>
+                  <p
+                    v-else-if="form.platform === 'grok'"
+                    class="mb-2 text-sm text-blue-800 dark:text-blue-300"
+                  >
+                    请输入 xAI OAuth Access Token。建议同时填写 Refresh
+                    Token，以便自动刷新订阅凭证。
+                  </p>
                   <div
                     class="mb-2 mt-2 rounded-lg border border-blue-300 bg-white/80 p-3 dark:border-blue-600 dark:bg-gray-800/80"
                   >
@@ -1953,6 +2214,15 @@
                     >
                       请从已完成授权的 Droid CLI 或 Factory.ai 导出的凭证中获取 Access Token 与
                       Refresh Token。
+                    </p>
+                    <p
+                      v-else-if="form.platform === 'grok'"
+                      class="text-xs text-blue-800 dark:text-blue-300"
+                    >
+                      请粘贴 xAI OAuth Access Token / Refresh Token。OAuth 流量默认发往
+                      <code class="rounded bg-blue-100 px-1 py-0.5 font-mono dark:bg-blue-900/50"
+                        >https://cli-chat-proxy.grok.com/v1</code
+                      >。
                     </p>
                   </div>
                   <p
@@ -2000,7 +2270,13 @@
                 </p>
               </div>
 
-              <div v-if="form.platform === 'openai' || form.platform === 'droid'">
+              <div
+                v-if="
+                  form.platform === 'openai' ||
+                  form.platform === 'droid' ||
+                  form.platform === 'grok'
+                "
+              >
                 <label class="mb-3 block text-sm font-semibold text-gray-700 dark:text-gray-300"
                   >Refresh Token *</label
                 >
@@ -2019,6 +2295,9 @@
                   <i class="fas fa-info-circle mr-1" />
                   <template v-if="form.platform === 'openai'">
                     系统将使用 Refresh Token 自动获取 Access Token 和用户信息
+                  </template>
+                  <template v-else-if="form.platform === 'grok'">
+                    系统将使用 Refresh Token 向官方 auth.x.ai 刷新 Grok CLI 订阅凭证。
                   </template>
                   <template v-else>
                     系统将使用 Refresh Token 自动刷新 Factory.ai 访问令牌，确保账户保持可用。
@@ -2053,6 +2332,101 @@
                   留空使用默认值 factory-cli/0.32.1，可根据需要自定义
                 </p>
               </div>
+            </div>
+
+            <!-- Grok API Key / 自定义中转。与其它平台一致只在新建时渲染：
+                 updateAccount 的 grok 分支读的是 form.customUpstream，从不读
+                 grokBaseUrlMode、也不发 baseUrlMode，所以编辑态显示这个下拉框
+                 只会让用户以为改了上游、实际被静默丢弃。 -->
+            <div
+              v-if="form.addType === 'apikey' && form.platform === 'grok' && !isEdit"
+              class="space-y-4 rounded-lg border border-zinc-200 bg-zinc-50 p-4 dark:border-zinc-700 dark:bg-zinc-900/30"
+            >
+              <div class="mb-2 flex items-start gap-3">
+                <div
+                  class="mt-1 flex h-8 w-8 flex-shrink-0 items-center justify-center rounded-lg bg-zinc-800"
+                >
+                  <i class="fas fa-key text-sm text-white" />
+                </div>
+                <div>
+                  <h5 class="mb-2 font-semibold text-zinc-900 dark:text-zinc-100">
+                    官方 xAI API 或自定义中转
+                  </h5>
+                  <p class="text-sm text-zinc-700 dark:text-zinc-300">
+                    官方模式使用 <code class="font-mono">xai-...</code> 密钥访问
+                    api.x.ai；自定义中转则填写第三方 OpenAI 形态的 Grok 端点与对应密钥。
+                  </p>
+                </div>
+              </div>
+
+              <div>
+                <label class="mb-2 block text-sm font-semibold text-gray-700 dark:text-gray-300"
+                  >上游模式</label
+                >
+                <select
+                  v-model="form.grokBaseUrlMode"
+                  class="form-input w-full border-gray-300 dark:border-gray-600 dark:bg-gray-700 dark:text-gray-200"
+                >
+                  <option value="api">官方 xAI API (api.x.ai)</option>
+                  <option value="us-east-1">区域 API (us-east-1)</option>
+                  <option value="us-west-2">区域 API (us-west-2)</option>
+                  <option value="eu-west-1">区域 API (eu-west-1)</option>
+                  <option value="custom">自定义中转</option>
+                </select>
+              </div>
+
+              <div v-if="form.grokBaseUrlMode === 'custom'">
+                <label class="mb-2 block text-sm font-semibold text-gray-700 dark:text-gray-300"
+                  >自定义 Base URL *</label
+                >
+                <input
+                  v-model="form.baseUrl"
+                  class="form-input w-full border-gray-300 dark:border-gray-600 dark:bg-gray-700 dark:text-gray-200"
+                  placeholder="https://relay.example.com/v1"
+                  type="url"
+                />
+                <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">
+                  保留路径前缀（如 /xai/v1）。上游需提供 /responses、/chat/completions。
+                </p>
+              </div>
+
+              <div>
+                <label class="mb-2 block text-sm font-semibold text-gray-700 dark:text-gray-300"
+                  >API Key *</label
+                >
+                <input
+                  v-model="form.apiKey"
+                  class="form-input w-full border-gray-300 dark:border-gray-600 dark:bg-gray-700 dark:text-gray-200"
+                  placeholder="xai-... 或中转站密钥"
+                  :type="showApiKey ? 'text' : 'password'"
+                />
+              </div>
+            </div>
+
+            <!-- Grok OAuth 自定义上游 overlay -->
+            <div
+              v-if="form.platform === 'grok' && form.addType !== 'apikey'"
+              class="space-y-3 rounded-lg border border-amber-200 bg-amber-50 p-4 dark:border-amber-700 dark:bg-amber-900/20"
+            >
+              <label class="flex cursor-pointer items-start gap-2">
+                <input v-model="form.customUpstream" class="mt-1" type="checkbox" />
+                <span>
+                  <span class="block text-sm font-semibold text-gray-800 dark:text-gray-200"
+                    >OAuth + 自定义上游 URL</span
+                  >
+                  <span class="text-xs text-gray-600 dark:text-gray-400">
+                    仍使用 OAuth 订阅凭证，但把 chat/media 发到自定义中转。授权与刷新始终走官方
+                    auth.x.ai。
+                  </span>
+                </span>
+              </label>
+              <input
+                v-if="form.customUpstream"
+                v-model="form.baseUrl"
+                class="form-input w-full border-gray-300 dark:border-gray-600 dark:bg-gray-700 dark:text-gray-200"
+                placeholder="https://relay.example.com/v1"
+                type="url"
+              />
             </div>
 
             <!-- API Key 模式输入 -->
@@ -3161,6 +3535,13 @@
                     + Sonnet 4.5
                   </button>
                   <button
+                    class="rounded-lg bg-violet-100 px-3 py-1 text-xs text-violet-700 transition-colors hover:bg-violet-200 dark:bg-violet-900/30 dark:text-violet-400 dark:hover:bg-violet-900/50"
+                    type="button"
+                    @click="addPresetMapping('claude-opus-4-6', 'claude-opus-4-6')"
+                  >
+                    + Opus 4.6
+                  </button>
+                  <button
                     class="rounded-lg bg-purple-100 px-3 py-1 text-xs text-purple-700 transition-colors hover:bg-purple-200 dark:bg-purple-900/30 dark:text-purple-400 dark:hover:bg-purple-900/50"
                     type="button"
                     @click="
@@ -3272,27 +3653,32 @@
                 <p class="mt-1 text-xs text-gray-500">账号被限流后暂停调度的时间（分钟）</p>
               </div>
             </div>
-
-            <!-- 上游错误处理（编辑模式）-->
-            <div v-if="form.platform === 'claude-console'">
-              <label class="mb-3 block text-sm font-semibold text-gray-700 dark:text-gray-300">
-                上游错误处理
-              </label>
-              <label class="inline-flex cursor-pointer items-center">
-                <input
-                  v-model="form.disableAutoProtection"
-                  class="mr-2 rounded border-gray-300 text-blue-600 focus:border-blue-500 focus:ring focus:ring-blue-200 dark:border-gray-600 dark:bg-gray-700"
-                  type="checkbox"
-                />
-                <span class="text-sm text-gray-700 dark:text-gray-300">
-                  上游错误不自动暂停调度
-                </span>
-              </label>
-              <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">
-                勾选后遇到 401/400/429/529 等上游错误仅记录日志并透传，不自动禁用或限流
-              </p>
-            </div>
           </div>
+
+          <!-- 上游错误处理（编辑模式）-->
+          <div v-if="autoProtectionPlatforms.includes(form.platform)">
+            <label class="mb-3 block text-sm font-semibold text-gray-700 dark:text-gray-300">
+              上游错误处理
+            </label>
+            <label class="inline-flex cursor-pointer items-center">
+              <input
+                v-model="form.disableAutoProtection"
+                class="mr-2 rounded border-gray-300 text-blue-600 focus:border-blue-500 focus:ring focus:ring-blue-200 dark:border-gray-600 dark:bg-gray-700"
+                type="checkbox"
+              />
+              <span class="text-sm text-gray-700 dark:text-gray-300"> 上游错误不自动暂停调度 </span>
+            </label>
+            <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">
+              勾选后遇到 401/400/429/529 等上游错误仅记录日志并透传，不自动禁用或限流
+            </p>
+          </div>
+
+          <TempUnavailablePolicyFields
+            v-if="form.platform === 'claude'"
+            v-model:disable-temp-unavailable="form.disableTempUnavailable"
+            v-model:temp-unavailable-503-ttl-seconds="form.tempUnavailable503TtlSeconds"
+            v-model:temp-unavailable-5xx-ttl-seconds="form.tempUnavailable5xxTtlSeconds"
+          />
 
           <!-- OpenAI-Responses 特定字段（编辑模式）-->
           <div v-if="form.platform === 'openai-responses'" class="space-y-4">
@@ -3357,6 +3743,24 @@
               </label>
               <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">
                 勾选后遇到 401/429 等上游错误仅记录日志并透传，不自动暂停调度
+              </p>
+            </div>
+
+            <div>
+              <label class="mb-3 block text-sm font-semibold text-gray-700 dark:text-gray-300"
+                >Provider 端点类型</label
+              >
+              <select
+                v-model="form.providerEndpoint"
+                class="form-input w-full border-gray-300 dark:border-gray-600 dark:bg-gray-700 dark:text-gray-200"
+              >
+                <option value="responses">Responses（推荐）</option>
+                <option value="completions">Chat Completions</option>
+                <option value="auto">自动（保持原始路径）</option>
+              </select>
+              <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">
+                指定 Provider 支持的端点类型。Responses 会将所有请求路由到（包括来自
+                /v1/chat/completions 的请求会自动转换）；自动则保持原始路径
               </p>
             </div>
 
@@ -3425,24 +3829,26 @@
                 {{ errors.baseUrl }}
               </p>
               <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">
-                填写 API 基础地址，必须以
-                <code class="rounded bg-gray-100 px-1 dark:bg-gray-600">/models</code>
-                结尾。系统会自动拼接
+                支持三种格式，系统自动识别：
+              </p>
+              <p class="mt-0.5 text-xs text-gray-400 dark:text-gray-500">
+                以 /models 结尾:
                 <code class="rounded bg-gray-100 px-1 dark:bg-gray-600"
-                  >/{model}:generateContent</code
+                  >https://proxy.com/v1beta/models</code
                 >
               </p>
               <p class="mt-0.5 text-xs text-gray-400 dark:text-gray-500">
-                官方:
+                模板模式:
                 <code class="rounded bg-gray-100 px-1 dark:bg-gray-600"
-                  >https://generativelanguage.googleapis.com/v1beta/models</code
+                  >https://proxy.com/api/{model}:{action}</code
                 >
               </p>
               <p class="mt-0.5 text-xs text-gray-400 dark:text-gray-500">
-                上游为 CRS:
+                域名:
                 <code class="rounded bg-gray-100 px-1 dark:bg-gray-600"
-                  >https://your-crs.com/gemini/v1beta/models</code
+                  >https://generativelanguage.googleapis.com</code
                 >
+                (自动拼接 /v1beta/models)
               </p>
             </div>
 
@@ -3912,12 +4318,13 @@
 
 <script setup>
 import { ref, computed, watch, onMounted } from 'vue'
-import { showToast } from '@/utils/toast'
-import { apiClient } from '@/config/api'
+import { showToast } from '@/utils/tools'
+
+import * as httpApis from '@/utils/http_apis'
 import { useAccountsStore } from '@/stores/accounts'
-import { useConfirm } from '@/composables/useConfirm'
 import ProxyConfig from './ProxyConfig.vue'
 import OAuthFlow from './OAuthFlow.vue'
+import TempUnavailablePolicyFields from './TempUnavailablePolicyFields.vue'
 import ConfirmModal from '@/components/common/ConfirmModal.vue'
 import GroupManagementModal from './GroupManagementModal.vue'
 import ApiKeyManagementModal from './ApiKeyManagementModal.vue'
@@ -3932,11 +4339,47 @@ const props = defineProps({
 const emit = defineEmits(['close', 'success', 'platform-changed'])
 
 const accountsStore = useAccountsStore()
-const { showConfirmModal, confirmOptions, showConfirm, handleConfirm, handleCancel } = useConfirm()
+
+// 确认弹窗状态
+const showConfirmModal = ref(false)
+const confirmOptions = ref({ title: '', message: '', confirmText: '继续', cancelText: '取消' })
+let confirmResolve = null
+const showConfirm = (title, message, confirmText = '继续', cancelText = '取消') => {
+  return new Promise((resolve) => {
+    confirmOptions.value = { title, message, confirmText, cancelText }
+    confirmResolve = resolve
+    showConfirmModal.value = true
+  })
+}
+const handleConfirm = () => {
+  showConfirmModal.value = false
+  confirmResolve?.(true)
+  confirmResolve = null
+}
+const handleCancel = () => {
+  showConfirmModal.value = false
+  confirmResolve?.(false)
+  confirmResolve = null
+}
 
 // 是否为编辑模式
 const isEdit = computed(() => !!props.account)
 const show = ref(true)
+
+// 支持 disableAutoProtection 的平台白名单
+const autoProtectionPlatforms = [
+  'claude-console',
+  'ccr',
+  'droid',
+  'bedrock',
+  'azure-openai',
+  'azure_openai',
+  'gemini',
+  'gemini-api',
+  'openai',
+  'openai-responses',
+  'grok'
+]
 
 // OAuthFlow 组件引用
 const oauthFlowRef = ref(null)
@@ -3992,6 +4435,8 @@ const determinePlatformGroup = (platform) => {
     return 'gemini'
   } else if (platform === 'droid') {
     return 'droid'
+  } else if (platform === 'grok') {
+    return 'grok'
   }
   return ''
 }
@@ -4118,11 +4563,82 @@ const initProxyConfig = () => {
   return normalizeProxyFormState(props.account?.proxy)
 }
 
+const toFormCooldownOverrideValue = (value) => {
+  if (value === null || value === undefined || value === '') {
+    return ''
+  }
+  const parsed = Number(value)
+  return Number.isFinite(parsed) && parsed >= 0 ? Math.floor(parsed) : ''
+}
+
+const normalizeAccountCooldownOverride = (value) => {
+  if (value === null || value === undefined || value === '') {
+    return null
+  }
+  const parsed = Number(value)
+  if (!Number.isFinite(parsed) || parsed < 0) {
+    return null
+  }
+  return Math.floor(parsed)
+}
+
+const toFormBoolean = (value) => value === true || value === 'true'
+
+const GEMINI_API_DEFAULT_BASE_URL = 'https://generativelanguage.googleapis.com'
+const GROK_DEFAULT_API_BASE_URL = 'https://api.x.ai/v1'
+
+// 切到 Grok 时会清空与 Gemini API 共用的 baseUrl，这里暂存原值以便切回来时还原
+let nonGrokBaseUrlStash = ''
+
+// Grok 的「上游模式」下拉框只有 api / 三个区域 / custom 五个选项，没有 cli。
+// 新建账户时若默认成 cli，用户不主动展开下拉框就会带着 cli 提交，而提交分支里
+// 没有 cli 的处理，最终落到 form.baseUrl —— 那个字段的默认值是 Gemini 的地址，
+// 于是 xai- 密钥会被发到 generativelanguage.googleapis.com。默认必须是 api。
+// （OAuth 账户仍是 cli：那条路径不展示这个下拉框，cli 才是它的真实上游。）
+function deriveGrokBaseUrlMode(account) {
+  if (account?.platform !== 'grok') {
+    return 'api'
+  }
+  if (account?.authType === 'api_key') {
+    return toFormBoolean(account?.customUpstream) ? 'custom' : 'api'
+  }
+  return 'cli'
+}
+
+function deriveBaseUrl(account) {
+  if (account?.platform === 'grok') {
+    return account?.baseUrl || ''
+  }
+  return account?.baseUrl || GEMINI_API_DEFAULT_BASE_URL
+}
+
+// Grok API Key 账户的上游地址。只有 custom 模式才使用用户填的 baseUrl；任何其它
+// 取值（包括将来新增却漏了分支的模式）都回落到官方 api.x.ai，绝不落到 form.baseUrl
+// —— 那个字段是与 Gemini API 共用的，兜底到它就等于把 xai- 密钥发给别家。
+// 用 null 原型：普通对象上 mode 取到 '__proto__' / 'constructor' 会顺着原型链拿到
+// 非字符串，`|| 默认值` 兜不住，注释里「其余一切取值都回落到官方」就不成立了。
+const GROK_REGIONAL_BASE_URLS = Object.assign(Object.create(null), {
+  api: GROK_DEFAULT_API_BASE_URL,
+  'us-east-1': 'https://us-east-1.api.x.ai/v1',
+  'us-west-2': 'https://us-west-2.api.x.ai/v1',
+  'eu-west-1': 'https://eu-west-1.api.x.ai/v1'
+})
+
+function resolveGrokApiKeyBaseUrl(mode, customBaseUrl) {
+  if (mode === 'custom') {
+    return customBaseUrl
+  }
+  return GROK_REGIONAL_BASE_URLS[mode] || GROK_DEFAULT_API_BASE_URL
+}
+
 // 表单数据
 const form = ref({
   platform: props.account?.platform || 'claude',
   addType: (() => {
     const platform = props.account?.platform || 'claude'
+    if (platform === 'grok') {
+      return props.account?.authType === 'api_key' ? 'apikey' : 'oauth'
+    }
     if (platform === 'gemini' || platform === 'gemini-antigravity' || platform === 'openai')
       return 'oauth'
     if (platform === 'claude') return 'oauth'
@@ -4155,8 +4671,11 @@ const form = ref({
   endpointType: props.account?.endpointType || 'anthropic',
   // OpenAI-Responses 特定字段
   baseApi: props.account?.baseApi || '',
+  providerEndpoint: props.account?.providerEndpoint || 'responses',
+  grokBaseUrlMode: deriveGrokBaseUrlMode(props.account),
+  customUpstream: toFormBoolean(props.account?.customUpstream),
   // Gemini-API 特定字段
-  baseUrl: props.account?.baseUrl || 'https://generativelanguage.googleapis.com',
+  baseUrl: deriveBaseUrl(props.account),
   rateLimitDuration: (() => {
     if (
       props.account?.rateLimitDuration !== undefined &&
@@ -4186,6 +4705,13 @@ const form = ref({
   disableAutoProtection:
     props.account?.disableAutoProtection === true ||
     props.account?.disableAutoProtection === 'true',
+  disableTempUnavailable: toFormBoolean(props.account?.disableTempUnavailable),
+  tempUnavailable503TtlSeconds: toFormCooldownOverrideValue(
+    props.account?.tempUnavailable503TtlSeconds
+  ),
+  tempUnavailable5xxTtlSeconds: toFormCooldownOverrideValue(
+    props.account?.tempUnavailable5xxTtlSeconds
+  ),
   // 额度管理字段
   dailyQuota: props.account?.dailyQuota || 0,
   dailyUsage: props.account?.dailyUsage || 0,
@@ -4193,10 +4719,12 @@ const form = ref({
   // 并发控制字段
   maxConcurrentTasks: props.account?.maxConcurrentTasks || 0,
   // Bedrock 特定字段
+  credentialType: props.account?.credentialType || 'access_key', // 'access_key' 或 'bearer_token'
   accessKeyId: props.account?.accessKeyId || '',
   secretAccessKey: props.account?.secretAccessKey || '',
   region: props.account?.region || '',
   sessionToken: props.account?.sessionToken || '',
+  bearerToken: props.account?.bearerToken || '', // Bearer Token 字段
   defaultModel: props.account?.defaultModel || '',
   smallFastModel: props.account?.smallFastModel || '',
   // Azure OpenAI 特定字段
@@ -4222,6 +4750,16 @@ const form = ref({
   expiresAt: props.account?.expiresAt || null
 })
 
+const buildClaudeTempUnavailablePolicyPayload = () => ({
+  disableTempUnavailable: !!form.value.disableTempUnavailable,
+  tempUnavailable503TtlSeconds: normalizeAccountCooldownOverride(
+    form.value.tempUnavailable503TtlSeconds
+  ),
+  tempUnavailable5xxTtlSeconds: normalizeAccountCooldownOverride(
+    form.value.tempUnavailable5xxTtlSeconds
+  )
+})
+
 // 模型限制配置
 const modelRestrictionMode = ref('whitelist') // 'whitelist' 或 'mapping'
 const allowedModels = ref([
@@ -4231,20 +4769,20 @@ const allowedModels = ref([
   'claude-3-5-haiku-20241022'
 ]) // 白名单模式下选中的模型列表
 
-// 常用模型列表
-const commonModels = [
-  { value: 'claude-opus-4-5-20251101', label: 'Claude Opus 4.5', color: 'blue' },
-  { value: 'claude-sonnet-4-20250514', label: 'Claude Sonnet 4', color: 'blue' },
-  { value: 'claude-sonnet-4-5-20250929', label: 'Claude Sonnet 4.5', color: 'indigo' },
-  { value: 'claude-3-5-haiku-20241022', label: 'Claude 3.5 Haiku', color: 'green' },
-  { value: 'claude-haiku-4-5-20251001', label: 'Claude Haiku 4.5', color: 'emerald' },
-  { value: 'claude-opus-4-20250514', label: 'Claude Opus 4', color: 'purple' },
-  { value: 'claude-opus-4-1-20250805', label: 'Claude Opus 4.1', color: 'purple' },
-  { value: 'deepseek-chat', label: 'DeepSeek Chat', color: 'cyan' },
-  { value: 'Qwen', label: 'Qwen', color: 'orange' },
-  { value: 'Kimi', label: 'Kimi', color: 'pink' },
-  { value: 'GLM', label: 'GLM', color: 'teal' }
-]
+// 常用模型列表（从 API 获取）
+const commonModels = ref([])
+
+// 加载模型列表
+const loadCommonModels = async () => {
+  try {
+    const result = await httpApis.getModelsApi()
+    if (result.success && result.data?.all) {
+      commonModels.value = result.data.all
+    }
+  } catch (error) {
+    console.error('Failed to load models:', error)
+  }
+}
 
 // 模型映射表数据
 const modelMappings = ref([])
@@ -4359,6 +4897,7 @@ const errors = ref({
   accessKeyId: '',
   secretAccessKey: '',
   region: '',
+  bearerToken: '',
   azureEndpoint: '',
   deploymentName: ''
 })
@@ -4451,7 +4990,7 @@ const loadAccountUsage = async () => {
   if (!isEdit.value || !props.account?.id) return
 
   try {
-    const response = await apiClient.get(`/admin/claude-console-accounts/${props.account.id}/usage`)
+    const response = await httpApis.getClaudeConsoleAccountUsageApi(props.account.id)
     if (response) {
       // 更新表单中的使用量数据
       form.value.dailyUsage = response.dailyUsage || 0
@@ -4481,6 +5020,8 @@ const selectPlatformGroup = (group) => {
     form.value.platform = 'gemini' // Default to Gemini CLI, user can select Antigravity
   } else if (group === 'droid') {
     form.value.platform = 'droid'
+  } else if (group === 'grok') {
+    form.value.platform = 'grok'
   }
 }
 
@@ -4887,6 +5428,7 @@ const handleOAuthSuccess = async (tokenInfoOrList) => {
       data.unifiedClientId = form.value.unifiedClientId || ''
       data.maxConcurrency = form.value.serialQueueEnabled ? 1 : 0
       data.rateLimitDuration = form.value.enableRateLimit ? 5 : 0
+      Object.assign(data, buildClaudeTempUnavailablePolicyPayload())
       // 添加订阅类型信息
       data.subscriptionInfo = {
         accountType: form.value.subscriptionType || 'claude_max',
@@ -4911,6 +5453,19 @@ const handleOAuthSuccess = async (tokenInfoOrList) => {
       data.openaiOauth = tokenInfo.tokens || tokenInfo
       data.accountInfo = tokenInfo.accountInfo
       data.priority = form.value.priority || 50
+    } else if (currentPlatform === 'grok') {
+      data.authType = 'oauth'
+      data.accessToken =
+        tokenInfo.tokens?.accessToken || tokenInfo.accessToken || tokenInfo.access_token || ''
+      data.refreshToken =
+        tokenInfo.tokens?.refreshToken || tokenInfo.refreshToken || tokenInfo.refresh_token || ''
+      data.expiresAt = tokenInfo.tokens?.expiresAt || tokenInfo.expiresAt || ''
+      data.tokenType = tokenInfo.tokens?.tokenType || tokenInfo.tokenType || 'Bearer'
+      data.email = tokenInfo.accountInfo?.email || ''
+      data.priority = form.value.priority || 50
+      data.customUpstream = !!form.value.customUpstream
+      data.baseUrl = form.value.customUpstream ? form.value.baseUrl : ''
+      data.platform = 'grok'
     } else if (currentPlatform === 'droid') {
       const rawTokens = tokenInfo.tokens || tokenInfo || {}
 
@@ -4986,6 +5541,8 @@ const handleOAuthSuccess = async (tokenInfoOrList) => {
       result = await accountsStore.createOpenAIAccount(data)
     } else if (currentPlatform === 'droid') {
       result = await accountsStore.createDroidAccount(data)
+    } else if (currentPlatform === 'grok') {
+      result = await accountsStore.createGrokAccount(data)
     } else {
       result = await accountsStore.createGeminiAccount(data)
     }
@@ -5073,14 +5630,27 @@ const createAccount = async () => {
       hasError = true
     }
   } else if (form.value.platform === 'bedrock') {
-    // Bedrock 验证
-    if (!form.value.accessKeyId || form.value.accessKeyId.trim() === '') {
-      errors.value.accessKeyId = '请填写 AWS 访问密钥 ID'
-      hasError = true
-    }
-    if (!form.value.secretAccessKey || form.value.secretAccessKey.trim() === '') {
-      errors.value.secretAccessKey = '请填写 AWS 秘密访问密钥'
-      hasError = true
+    // Bedrock 验证 - 根据凭证类型进行不同验证
+    if (form.value.credentialType === 'access_key') {
+      // Access Key 模式：创建时必填，编辑时可选（留空则保持原有凭证）
+      if (!isEdit.value) {
+        if (!form.value.accessKeyId || form.value.accessKeyId.trim() === '') {
+          errors.value.accessKeyId = '请填写 AWS 访问密钥 ID'
+          hasError = true
+        }
+        if (!form.value.secretAccessKey || form.value.secretAccessKey.trim() === '') {
+          errors.value.secretAccessKey = '请填写 AWS 秘密访问密钥'
+          hasError = true
+        }
+      }
+    } else if (form.value.credentialType === 'bearer_token') {
+      // Bearer Token 模式：创建时必填，编辑时可选（留空则保持原有凭证）
+      if (!isEdit.value) {
+        if (!form.value.bearerToken || form.value.bearerToken.trim() === '') {
+          errors.value.bearerToken = '请填写 Bearer Token'
+          hasError = true
+        }
+      }
     }
     if (!form.value.region || form.value.region.trim() === '') {
       errors.value.region = '请选择 AWS 区域'
@@ -5115,6 +5685,11 @@ const createAccount = async () => {
         errors.value.accessToken = '请填写 Access Token'
         hasError = true
       }
+    } else if (form.value.platform === 'grok') {
+      if (!form.value.accessToken || form.value.accessToken.trim() === '') {
+        errors.value.accessToken = '请填写 Access Token'
+        hasError = true
+      }
     } else if (form.value.platform === 'droid') {
       if (!form.value.accessToken || form.value.accessToken.trim() === '') {
         errors.value.accessToken = '请填写 Access Token'
@@ -5139,12 +5714,17 @@ const createAccount = async () => {
         errors.value.apiKey = '请填写 API Key'
         hasError = true
       }
-      // 验证 baseUrl 必须以 /models 结尾
       if (!form.value.baseUrl || form.value.baseUrl.trim() === '') {
         errors.value.baseUrl = '请填写 API 基础地址'
         hasError = true
-      } else if (!form.value.baseUrl.trim().endsWith('/models')) {
-        errors.value.baseUrl = 'API 基础地址必须以 /models 结尾'
+      }
+    } else if (form.value.platform === 'grok') {
+      if (!form.value.apiKey || form.value.apiKey.trim() === '') {
+        errors.value.apiKey = '请填写 API Key'
+        hasError = true
+      }
+      if (form.value.grokBaseUrlMode === 'custom' && !form.value.baseUrl?.trim()) {
+        errors.value.baseUrl = '请填写自定义 Base URL'
         hasError = true
       }
     } else {
@@ -5273,6 +5853,22 @@ const createAccount = async () => {
       data.needsImmediateRefresh = true
       data.requireRefreshSuccess = true // 必须刷新成功才能创建账户
       data.priority = form.value.priority || 50
+    } else if (form.value.platform === 'grok') {
+      data.priority = form.value.priority || 50
+      data.platform = 'grok'
+      if (form.value.addType === 'apikey') {
+        data.authType = 'api_key'
+        data.apiKey = form.value.apiKey
+        data.baseUrlMode = form.value.grokBaseUrlMode
+        data.baseUrl = resolveGrokApiKeyBaseUrl(form.value.grokBaseUrlMode, form.value.baseUrl)
+        data.customUpstream = form.value.grokBaseUrlMode === 'custom'
+      } else {
+        data.authType = 'oauth'
+        data.accessToken = form.value.accessToken?.trim() || ''
+        data.refreshToken = form.value.refreshToken?.trim() || ''
+        data.customUpstream = !!form.value.customUpstream
+        data.baseUrl = form.value.customUpstream ? form.value.baseUrl : ''
+      }
     } else if (form.value.platform === 'droid') {
       data.priority = form.value.priority || 50
       data.endpointType = form.value.endpointType || 'anthropic'
@@ -5305,9 +5901,7 @@ const createAccount = async () => {
       data.userAgent = form.value.userAgent || null
       // 如果不启用限流，传递 0 表示不限流
       data.rateLimitDuration = form.value.enableRateLimit ? form.value.rateLimitDuration || 60 : 0
-      // 上游错误处理（仅 Claude Console）
       if (form.value.platform === 'claude-console') {
-        data.disableAutoProtection = !!form.value.disableAutoProtection
         data.interceptWarmup = !!form.value.interceptWarmup
       }
       // 额度管理字段
@@ -5320,6 +5914,7 @@ const createAccount = async () => {
       data.baseApi = form.value.baseApi
       data.apiKey = form.value.apiKey
       data.userAgent = form.value.userAgent || ''
+      data.providerEndpoint = form.value.providerEndpoint || 'responses'
       data.priority = form.value.priority || 50
       data.rateLimitDuration = 60 // 默认值60，不从用户输入获取
       data.dailyQuota = form.value.dailyQuota || 0
@@ -5338,12 +5933,21 @@ const createAccount = async () => {
         ? form.value.supportedModels
         : []
     } else if (form.value.platform === 'bedrock') {
-      // Bedrock 账户特定数据 - 构造 awsCredentials 对象
-      data.awsCredentials = {
-        accessKeyId: form.value.accessKeyId,
-        secretAccessKey: form.value.secretAccessKey,
-        sessionToken: form.value.sessionToken || null
+      // Bedrock 账户特定数据
+      data.credentialType = form.value.credentialType || 'access_key'
+
+      // 根据凭证类型构造不同的凭证对象
+      if (form.value.credentialType === 'access_key') {
+        data.awsCredentials = {
+          accessKeyId: form.value.accessKeyId,
+          secretAccessKey: form.value.secretAccessKey,
+          sessionToken: form.value.sessionToken || null
+        }
+      } else if (form.value.credentialType === 'bearer_token') {
+        // Bearer Token 模式：必须传递 Bearer Token
+        data.bearerToken = form.value.bearerToken
       }
+
       data.region = form.value.region
       data.defaultModel = form.value.defaultModel || null
       data.smallFastModel = form.value.smallFastModel || null
@@ -5364,6 +5968,11 @@ const createAccount = async () => {
       data.schedulable = form.value.schedulable !== false
     }
 
+    // 支持 disableAutoProtection 的平台才写入
+    if (autoProtectionPlatforms.includes(form.value.platform)) {
+      data.disableAutoProtection = !!form.value.disableAutoProtection
+    }
+
     let result
     if (form.value.platform === 'claude') {
       result = await accountsStore.createClaudeAccount(data)
@@ -5372,6 +5981,8 @@ const createAccount = async () => {
       result = await accountsStore.createClaudeConsoleAccount(data)
     } else if (form.value.platform === 'droid') {
       result = await accountsStore.createDroidAccount(data)
+    } else if (form.value.platform === 'grok') {
+      result = await accountsStore.createGrokAccount(data)
     } else if (form.value.platform === 'openai-responses') {
       result = await accountsStore.createOpenAIResponsesAccount(data)
     } else if (form.value.platform === 'bedrock') {
@@ -5430,15 +6041,11 @@ const updateAccount = async () => {
     return
   }
 
-  // Gemini API 的 baseUrl 验证（必须以 /models 结尾）
+  // Gemini API 的 baseUrl 验证
   if (form.value.platform === 'gemini-api') {
     const baseUrl = form.value.baseUrl?.trim() || ''
     if (!baseUrl) {
       errors.value.baseUrl = '请填写 API 基础地址'
-      return
-    }
-    if (!baseUrl.endsWith('/models')) {
-      errors.value.baseUrl = 'API 基础地址必须以 /models 结尾'
       return
     }
   }
@@ -5546,6 +6153,13 @@ const updateAccount = async () => {
         if (trimmedRefreshToken) {
           data.refreshToken = trimmedRefreshToken
         }
+      } else if (props.account.platform === 'grok') {
+        if (trimmedAccessToken) {
+          data.accessToken = trimmedAccessToken
+        }
+        if (trimmedRefreshToken) {
+          data.refreshToken = trimmedRefreshToken
+        }
       }
     }
 
@@ -5616,6 +6230,7 @@ const updateAccount = async () => {
       data.unifiedClientId = form.value.unifiedClientId || ''
       data.maxConcurrency = form.value.serialQueueEnabled ? 1 : 0
       data.rateLimitDuration = form.value.enableRateLimit ? 5 : 0
+      Object.assign(data, buildClaudeTempUnavailablePolicyPayload())
       // 更新订阅类型信息
       data.subscriptionInfo = {
         accountType: form.value.subscriptionType || 'claude_max',
@@ -5646,8 +6261,6 @@ const updateAccount = async () => {
       data.userAgent = form.value.userAgent || null
       // 如果不启用限流，传递 0 表示不限流
       data.rateLimitDuration = form.value.enableRateLimit ? form.value.rateLimitDuration || 60 : 0
-      // 上游错误处理
-      data.disableAutoProtection = !!form.value.disableAutoProtection
       // 拦截预热请求
       data.interceptWarmup = !!form.value.interceptWarmup
       // 额度管理字段
@@ -5664,6 +6277,7 @@ const updateAccount = async () => {
         data.apiKey = form.value.apiKey
       }
       data.userAgent = form.value.userAgent || ''
+      data.providerEndpoint = form.value.providerEndpoint || 'responses'
       data.priority = form.value.priority || 50
       // 编辑时不上传 rateLimitDuration，保持原值
       data.dailyQuota = form.value.dailyQuota || 0
@@ -5673,19 +6287,33 @@ const updateAccount = async () => {
 
     // Bedrock 特定更新
     if (props.account.platform === 'bedrock') {
-      // 只有当有凭证变更时才构造 awsCredentials 对象
-      if (form.value.accessKeyId || form.value.secretAccessKey || form.value.sessionToken) {
-        data.awsCredentials = {}
-        if (form.value.accessKeyId) {
-          data.awsCredentials.accessKeyId = form.value.accessKeyId
+      // 更新凭证类型
+      if (form.value.credentialType) {
+        data.credentialType = form.value.credentialType
+      }
+
+      // 根据凭证类型更新凭证
+      if (form.value.credentialType === 'access_key') {
+        // 只有当有凭证变更时才构造 awsCredentials 对象
+        if (form.value.accessKeyId || form.value.secretAccessKey || form.value.sessionToken) {
+          data.awsCredentials = {}
+          if (form.value.accessKeyId) {
+            data.awsCredentials.accessKeyId = form.value.accessKeyId
+          }
+          if (form.value.secretAccessKey) {
+            data.awsCredentials.secretAccessKey = form.value.secretAccessKey
+          }
+          if (form.value.sessionToken !== undefined) {
+            data.awsCredentials.sessionToken = form.value.sessionToken || null
+          }
         }
-        if (form.value.secretAccessKey) {
-          data.awsCredentials.secretAccessKey = form.value.secretAccessKey
-        }
-        if (form.value.sessionToken !== undefined) {
-          data.awsCredentials.sessionToken = form.value.sessionToken || null
+      } else if (form.value.credentialType === 'bearer_token') {
+        // Bearer Token 模式：更新 Bearer Token（编辑时可选，留空则保留原有凭证）
+        if (form.value.bearerToken && form.value.bearerToken.trim()) {
+          data.bearerToken = form.value.bearerToken
         }
       }
+
       if (form.value.region) {
         data.region = form.value.region
       }
@@ -5712,6 +6340,19 @@ const updateAccount = async () => {
       }
     }
 
+    // Grok 特定更新
+    if (props.account.platform === 'grok') {
+      data.priority = form.value.priority || 50
+      data.authType = props.account.authType || 'oauth'
+      data.customUpstream = !!form.value.customUpstream
+      if (form.value.apiKey && form.value.apiKey.trim() && data.authType === 'api_key') {
+        data.apiKey = form.value.apiKey
+      }
+      if (form.value.customUpstream && form.value.baseUrl && form.value.baseUrl.trim()) {
+        data.baseUrl = form.value.baseUrl
+      }
+    }
+
     // Gemini API 特定更新
     if (props.account.platform === 'gemini-api') {
       data.baseUrl = form.value.baseUrl || 'https://generativelanguage.googleapis.com'
@@ -5723,6 +6364,11 @@ const updateAccount = async () => {
       data.supportedModels = Array.isArray(form.value.supportedModels)
         ? form.value.supportedModels
         : []
+    }
+
+    // 支持 disableAutoProtection 的平台才写入
+    if (autoProtectionPlatforms.includes(props.account.platform)) {
+      data.disableAutoProtection = !!form.value.disableAutoProtection
     }
 
     if (props.account.platform === 'claude') {
@@ -5743,6 +6389,8 @@ const updateAccount = async () => {
       await accountsStore.updateGeminiApiAccount(props.account.id, data)
     } else if (props.account.platform === 'droid') {
       await accountsStore.updateDroidAccount(props.account.id, data)
+    } else if (props.account.platform === 'grok') {
+      await accountsStore.updateGrokAccount(props.account.id, data)
     } else {
       throw new Error(`不支持的平台: ${props.account.platform}`)
     }
@@ -5873,7 +6521,7 @@ const filteredGroups = computed(() => {
 const loadGroups = async () => {
   loadingGroups.value = true
   try {
-    const response = await apiClient.get('/admin/account-groups')
+    const response = await httpApis.getAccountGroupsApi()
     groups.value = response.data || []
   } catch (error) {
     showToast('加载分组列表失败', 'error')
@@ -5944,9 +6592,24 @@ watch(
     } else if (newPlatform === 'openai') {
       // 切换到 OpenAI 时，使用 OAuth 作为默认方式
       form.value.addType = 'oauth'
+    } else if (newPlatform === 'grok') {
+      form.value.addType = 'oauth'
+      // baseUrl 是与 Gemini API 共用的字段，默认值是 Gemini 的地址。切到 Grok 后
+      // 若不清掉，用户选「自定义中转」时输入框里会预填着 Google 的地址。
+      // 暂存原值，切回去时还给用户 —— 直接清掉会把他手输的私有代理地址吃掉。
+      if (!isEdit.value) {
+        nonGrokBaseUrlStash = form.value.baseUrl || nonGrokBaseUrlStash
+        form.value.baseUrl = ''
+        form.value.grokBaseUrlMode = 'api'
+      }
     } else if (newPlatform === 'gemini-api' || newPlatform === 'azure_openai') {
       // 切换到 Gemini API 或 Azure OpenAI 时，使用 apikey 模式（直接创建，不需要 OAuth 流程）
       form.value.addType = 'apikey'
+      // 上面切到 Grok 时清空了共用的 baseUrl，这里补回去，否则「先选 Grok 再改选
+      // Gemini API」会落到一个空的必填项上。优先还原用户之前输入的值。
+      if (!isEdit.value && newPlatform === 'gemini-api' && !form.value.baseUrl) {
+        form.value.baseUrl = nonGrokBaseUrlStash || GEMINI_API_DEFAULT_BASE_URL
+      }
     }
 
     // 平台变化时，清空分组选择
@@ -6273,8 +6936,13 @@ watch(
         deploymentName: newAccount.deploymentName || '',
         // OpenAI-Responses 特定字段
         baseApi: newAccount.baseApi || '',
+        providerEndpoint: newAccount.providerEndpoint || 'responses',
+        // Grok 特定字段。这里重建的是整个 form 对象，漏掉这两个键会让编辑 Grok 账户时
+        // grokBaseUrlMode 变成 undefined、baseUrl 变成 Gemini 的默认地址。
+        grokBaseUrlMode: deriveGrokBaseUrlMode(newAccount),
+        customUpstream: toFormBoolean(newAccount.customUpstream),
         // Gemini-API 特定字段
-        baseUrl: newAccount.baseUrl || 'https://generativelanguage.googleapis.com',
+        baseUrl: deriveBaseUrl(newAccount),
         // 额度管理字段
         dailyQuota: newAccount.dailyQuota || 0,
         dailyUsage: newAccount.dailyUsage || 0,
@@ -6282,7 +6950,14 @@ watch(
         // 并发控制字段
         maxConcurrentTasks: newAccount.maxConcurrentTasks || 0,
         // 上游错误处理
-        disableAutoProtection: newAccount.disableAutoProtection === true
+        disableAutoProtection: toFormBoolean(newAccount.disableAutoProtection),
+        disableTempUnavailable: toFormBoolean(newAccount.disableTempUnavailable),
+        tempUnavailable503TtlSeconds: toFormCooldownOverrideValue(
+          newAccount.tempUnavailable503TtlSeconds
+        ),
+        tempUnavailable5xxTtlSeconds: toFormCooldownOverrideValue(
+          newAccount.tempUnavailable5xxTtlSeconds
+        )
       }
 
       // 如果是Claude Console账户，加载实时使用情况
@@ -6331,7 +7006,7 @@ watch(
             // 否则查找账户所属的分组
             const checkPromises = groups.value.map(async (group) => {
               try {
-                const response = await apiClient.get(`/admin/account-groups/${group.id}/members`)
+                const response = await httpApis.getAccountGroupMembersApi(group.id)
                 const members = response.data || []
                 if (members.some((m) => m.id === newAccount.id)) {
                   foundGroupIds.push(group.id)
@@ -6359,7 +7034,7 @@ watch(
 // 获取统一 User-Agent 信息
 const fetchUnifiedUserAgent = async () => {
   try {
-    const response = await apiClient.get('/admin/claude-code-version')
+    const response = await httpApis.getClaudeCodeVersionApi()
     if (response.success && response.userAgent) {
       unifiedUserAgent.value = response.userAgent
     } else {
@@ -6375,7 +7050,7 @@ const fetchUnifiedUserAgent = async () => {
 const clearUnifiedCache = async () => {
   clearingCache.value = true
   try {
-    const response = await apiClient.post('/admin/claude-code-version/clear')
+    const response = await httpApis.clearClaudeCodeVersionApi()
     if (response.success) {
       unifiedUserAgent.value = ''
       showToast('统一User-Agent缓存已清除', 'success')
@@ -6480,6 +7155,9 @@ onMounted(() => {
   if (isEdit.value) {
     initModelMappings()
   }
+
+  // 加载模型列表
+  loadCommonModels()
 
   // 获取Claude Code统一User-Agent信息
   fetchUnifiedUserAgent()

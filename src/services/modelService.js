@@ -18,7 +18,7 @@ class ModelService {
       (sum, config) => sum + config.models.length,
       0
     )
-    logger.success(`✅ Model service initialized with ${totalModels} models`)
+    logger.success(`Model service initialized with ${totalModels} models`)
   }
 
   /**
@@ -52,7 +52,10 @@ class ModelService {
           'gpt-5.1-codex',
           'gpt-5.1-codex-max',
           'gpt-5-2025-08-07',
-          'gpt-5-codex',
+          'gpt-5.3-codex',
+          'gpt-5.3-codex-spark',
+          'gpt-5.4',
+          'gpt-5.4-pro',
           'gpt-5.6-sol',
           'gpt-5.6-terra',
           'gpt-5.6-luna'
@@ -61,7 +64,12 @@ class ModelService {
       gemini: {
         provider: 'google',
         description: 'Google Gemini models',
-        models: ['gemini-2.5-pro', 'gemini-3-pro-preview', 'gemini-2.5-flash']
+        models: [
+          'gemini-2.5-pro',
+          'gemini-3-pro-preview',
+          'gemini-3.1-pro-preview',
+          'gemini-2.5-flash'
+        ]
       }
     }
   }

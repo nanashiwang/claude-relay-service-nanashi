@@ -129,23 +129,34 @@
             </div>
             <div class="flex items-center justify-between text-sm">
               <span class="text-gray-500 dark:text-gray-400">模拟客户端</span>
-              <span class="font-medium text-gray-700 dark:text-gray-300">{{ simulatedClient }}</span>
+              <span class="font-medium text-gray-700 dark:text-gray-300">{{
+                simulatedClient
+              }}</span>
             </div>
           </div>
 
           <!-- Sticky Diagnostics -->
-          <div class="mb-4 rounded-xl border border-indigo-200/70 bg-indigo-50/70 p-3 dark:border-indigo-500/30 dark:bg-indigo-900/20">
+          <div
+            class="mb-4 rounded-xl border border-indigo-200/70 bg-indigo-50/70 p-3 dark:border-indigo-500/30 dark:bg-indigo-900/20"
+          >
             <div class="mb-2 flex items-center justify-between">
               <div class="flex items-center gap-2">
                 <i class="fas fa-heartbeat text-sm text-indigo-500 dark:text-indigo-300" />
-                <span class="text-xs font-semibold text-indigo-700 dark:text-indigo-200">Sticky Diagnostics</span>
+                <span class="text-xs font-semibold text-indigo-700 dark:text-indigo-200"
+                  >Sticky Diagnostics</span
+                >
               </div>
               <button
                 class="rounded-md border border-indigo-200 bg-white px-2 py-1 text-xs text-indigo-600 transition hover:bg-indigo-50 disabled:cursor-not-allowed disabled:opacity-60 dark:border-indigo-500/40 dark:bg-indigo-900/40 dark:text-indigo-200 dark:hover:bg-indigo-900/60"
                 :disabled="stickyDiagnosticsLoading"
                 @click="fetchStickyDiagnostics"
               >
-                <i :class="['fas', stickyDiagnosticsLoading ? 'fa-spinner fa-spin' : 'fa-rotate-right']" />
+                <i
+                  :class="[
+                    'fas',
+                    stickyDiagnosticsLoading ? 'fa-spinner fa-spin' : 'fa-rotate-right'
+                  ]"
+                />
                 <span class="ml-1">Refresh</span>
               </button>
             </div>
@@ -166,22 +177,36 @@
             </div>
 
             <div v-else-if="stickyDiagnostics" class="space-y-2">
-              <div class="grid grid-cols-1 gap-1.5 text-xs text-gray-600 dark:text-gray-300 sm:grid-cols-2">
-                <div class="flex items-center justify-between rounded-md bg-white/70 px-2 py-1 dark:bg-gray-900/40">
+              <div
+                class="grid grid-cols-1 gap-1.5 text-xs text-gray-600 dark:text-gray-300 sm:grid-cols-2"
+              >
+                <div
+                  class="flex items-center justify-between rounded-md bg-white/70 px-2 py-1 dark:bg-gray-900/40"
+                >
                   <span>Auto Renewal</span>
-                  <span class="font-medium text-gray-800 dark:text-gray-100">{{ stickyAutoRenewText }}</span>
+                  <span class="font-medium text-gray-800 dark:text-gray-100">{{
+                    stickyAutoRenewText
+                  }}</span>
                 </div>
-                <div class="flex items-center justify-between rounded-md bg-white/70 px-2 py-1 dark:bg-gray-900/40">
+                <div
+                  class="flex items-center justify-between rounded-md bg-white/70 px-2 py-1 dark:bg-gray-900/40"
+                >
                   <span>Full TTL</span>
-                  <span class="font-medium text-gray-800 dark:text-gray-100">{{ stickyTtlText }}</span>
+                  <span class="font-medium text-gray-800 dark:text-gray-100">{{
+                    stickyTtlText
+                  }}</span>
                 </div>
-                <div class="flex items-center justify-between rounded-md bg-white/70 px-2 py-1 dark:bg-gray-900/40">
+                <div
+                  class="flex items-center justify-between rounded-md bg-white/70 px-2 py-1 dark:bg-gray-900/40"
+                >
                   <span>Renew Threshold</span>
                   <span class="font-medium text-gray-800 dark:text-gray-100">
                     {{ stickyThresholdText }} ({{ stickyRenewalModeText }})
                   </span>
                 </div>
-                <div class="flex items-center justify-between rounded-md bg-white/70 px-2 py-1 dark:bg-gray-900/40">
+                <div
+                  class="flex items-center justify-between rounded-md bg-white/70 px-2 py-1 dark:bg-gray-900/40"
+                >
                   <span>Active Sessions</span>
                   <span class="font-medium text-gray-800 dark:text-gray-100">
                     {{ stickyDiagnostics.activeSessionCount }}
@@ -598,7 +623,9 @@ const statusTextClass = computed(() => {
 })
 
 const inferredProvider = computed(() => inferProviderFromApiKeyProfile(props.apiKeyProfile))
-const inferredProviderLabel = computed(() => PROVIDER_CONFIG[inferredProvider.value]?.label || 'Claude')
+const inferredProviderLabel = computed(
+  () => PROVIDER_CONFIG[inferredProvider.value]?.label || 'Claude'
+)
 
 function applyInferredProvider() {
   const provider = inferredProvider.value

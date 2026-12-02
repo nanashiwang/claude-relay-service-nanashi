@@ -14,11 +14,60 @@ const crypto = require('crypto')
 const sessionHelper = require('../utils/sessionHelper')
 const unifiedGeminiScheduler = require('../services/unifiedGeminiScheduler')
 const apiKeyService = require('../services/apiKeyService')
+const redis = require('../models/redis')
 const { updateRateLimitCounters } = require('../utils/rateLimitHelper')
 const { parseSSELine } = require('../utils/sseParser')
 const axios = require('axios')
+const { getSafeMessage } = require('../utils/errorSanitizer')
 const ProxyHelper = require('../utils/proxyHelper')
 const GEMINI_RATE_LIMIT_RETRY_MAX_ATTEMPTS = 3
+const upstreamErrorHelper = require('../utils/upstreamErrorHelper')
+const { createRequestDetailMeta } = require('../utils/requestDetailHelper')
+
+// 处理 Gemini 上游错误，标记账户为临时不可用
+const handleGeminiUpstreamError = async (
+  errorStatus,
+  accountId,
+  accountType,
+  sessionHash,
+  headers,
+  disableAutoProtection = false
+) => {
+  if (!accountId || !errorStatus) {
+    return
+  }
+  const autoProtectionDisabled = disableAutoProtection === true || disableAutoProtection === 'true'
+  try {
+    if (errorStatus === 429) {
+      if (!autoProtectionDisabled) {
+        const ttl = upstreamErrorHelper.parseRetryAfter(headers)
+        await upstreamErrorHelper.markTempUnavailable(accountId, accountType || 'gemini', 429, ttl)
+        // 同时设置 rate-limit 状态，保持与 /messages handler 一致
+        await unifiedGeminiScheduler
+          .markAccountRateLimited(accountId, accountType || 'gemini', sessionHash)
+          .catch((e) => logger.warn('Failed to mark account as rate limited:', e))
+      }
+      if (sessionHash) {
+        await unifiedGeminiScheduler._deleteSessionMapping(sessionHash)
+      }
+      return
+    }
+    if (errorStatus >= 500 || errorStatus === 401 || errorStatus === 403) {
+      if (!autoProtectionDisabled) {
+        await upstreamErrorHelper.markTempUnavailable(
+          accountId,
+          accountType || 'gemini',
+          errorStatus
+        )
+      }
+    }
+    if (sessionHash) {
+      await unifiedGeminiScheduler._deleteSessionMapping(sessionHash)
+    }
+  } catch (e) {
+    logger.warn('[UpstreamError] Failed to handle Gemini upstream error:', e)
+  }
+}
 
 // ============================================================================
 // 工具函数
@@ -43,28 +92,64 @@ function buildGeminiApiUrl(baseUrl, model, action, apiKey, options = {}) {
   // 移除末尾的斜杠（如果有）
   const normalizedBaseUrl = baseUrl.replace(/\/+$/, '')
 
-  // 检查是否为新格式（以 /models 结尾）
-  const isNewFormat = normalizedBaseUrl.endsWith('/models')
+  // 模式 3: URL 模板（包含 {model} 占位符）
+  const isTemplate = normalizedBaseUrl.includes('{model}')
+  // 模式 2: 以 /models 结尾
+  const isModelsFormat = normalizedBaseUrl.endsWith('/models')
+
+  // 模板校验: 有 {model} 但没有 {action} 且 {model} 后面没有 : 开头的固定 action
+  if (isTemplate && !listModels && !normalizedBaseUrl.includes('{action}')) {
+    const afterModel = normalizedBaseUrl.split('{model}')[1] || ''
+    if (!afterModel.startsWith(':')) {
+      const err = new Error(
+        `Gemini baseUrl 模板配置错误: 包含 {model} 但缺少 :{action} 或固定 action。` +
+          `当前: ${baseUrl}，示例: https://proxy.com/v1beta/models/{model}:{action}`
+      )
+      err.statusCode = 400
+      throw err
+    }
+  }
 
   let url
   if (listModels) {
-    // 获取模型列表
-    if (isNewFormat) {
-      // 新格式: baseUrl 已包含 /v1beta/models，直接添加查询参数
+    if (isTemplate) {
+      // 模板模式: 分离 path 和 query，分别剔除含 {model}/{action} 的部分
+      const [pathPart, queryPart] = normalizedBaseUrl.split('?')
+      let cleanPath = pathPart.split('{model}')[0].replace(/\/+$/, '')
+      let cleanQuery = ''
+      if (queryPart) {
+        cleanQuery = queryPart
+          .split('&')
+          .filter((p) => !p.includes('{model}') && !p.includes('{action}'))
+          .join('&')
+      }
+      // 如果 {model} 在 query 里（path 未变），path 可能缺少 /models
+      if (cleanPath === pathPart.replace(/\/+$/, '') && !cleanPath.endsWith('/models')) {
+        logger.warn(
+          'Gemini 模板 {model} 在 query 中，listModels 路径可能不正确，自动追加 /v1beta/models',
+          { baseUrl }
+        )
+        cleanPath += '/v1beta/models'
+      }
+      const base = cleanQuery ? `${cleanPath}?${cleanQuery}` : cleanPath
+      const separator = base.includes('?') ? '&' : '?'
+      url = `${base}${separator}key=${apiKey}`
+    } else if (isModelsFormat) {
       url = `${normalizedBaseUrl}?key=${apiKey}`
     } else {
-      // 旧格式: 需要拼接 /v1beta/models
       url = `${normalizedBaseUrl}/v1beta/models?key=${apiKey}`
     }
   } else {
-    // 模型操作 (generateContent, streamGenerateContent, countTokens)
     const streamParam = stream ? '&alt=sse' : ''
 
-    if (isNewFormat) {
-      // 新格式: baseUrl 已包含 /v1beta/models，直接拼接 /{model}:action
+    if (isTemplate) {
+      // 模板模式: 直接替换占位符（{action} 可选，用户可硬编码 action）
+      url = normalizedBaseUrl.replace('{model}', model).replace('{action}', action)
+      const separator = url.includes('?') ? '&' : '?'
+      url += `${separator}key=${apiKey}${streamParam}`
+    } else if (isModelsFormat) {
       url = `${normalizedBaseUrl}/${model}:${action}?key=${apiKey}${streamParam}`
     } else {
-      // 旧格式: 需要拼接 /v1beta/models/{model}:action
       url = `${normalizedBaseUrl}/v1beta/models/${model}:${action}?key=${apiKey}${streamParam}`
     }
   }
@@ -126,7 +211,13 @@ function ensureGeminiPermissionMiddleware(req, res, next) {
 /**
  * 应用速率限制跟踪
  */
-async function applyRateLimitTracking(req, usageSummary, model, context = '') {
+async function applyRateLimitTracking(
+  req,
+  usageSummary,
+  model,
+  context = '',
+  preCalculatedCost = null
+) {
   if (!req.rateLimitInfo) {
     return
   }
@@ -137,7 +228,10 @@ async function applyRateLimitTracking(req, usageSummary, model, context = '') {
     const { totalTokens, totalCost } = await updateRateLimitCounters(
       req.rateLimitInfo,
       usageSummary,
-      model
+      model,
+      req.apiKey?.id,
+      'gemini',
+      preCalculatedCost
     )
 
     if (totalTokens > 0) {
@@ -345,6 +439,7 @@ async function handleMessages(req, res) {
   let accountId
   let accountType
   let sessionHash
+  let account
 
   try {
     const apiKeyData = req.apiKey
@@ -394,7 +489,7 @@ async function handleMessages(req, res) {
       logger.error('Failed to select Gemini account:', error)
       return res.status(503).json({
         error: {
-          message: error.message || 'No available Gemini accounts',
+          message: getSafeMessage(error) || 'No available Gemini accounts',
           type: 'service_unavailable'
         }
       })
@@ -404,7 +499,6 @@ async function handleMessages(req, res) {
     const isApiAccount = accountType === 'gemini-api'
 
     // 获取账户详情
-    let account
     if (isApiAccount) {
       account = await geminiApiAccountService.getAccount(accountId)
       if (!account) {
@@ -533,7 +627,14 @@ async function handleMessages(req, res) {
               0,
               0,
               model,
-              accountId
+              accountId,
+              'gemini',
+              null,
+              createRequestDetailMeta(req, {
+                requestBody: req.body,
+                stream,
+                statusCode: res.statusCode || 200
+              })
             )
           }
         }
@@ -563,7 +664,11 @@ async function handleMessages(req, res) {
           apiKeyId: apiKeyData.id,
           signal: abortController.signal,
           projectId: effectiveProjectId,
-          accountId: account.id
+          accountId: account.id,
+          requestMeta: createRequestDetailMeta(req, {
+            requestBody: req.body,
+            stream
+          })
         })
       } else {
         geminiResponse = await sendGeminiRequest({
@@ -577,7 +682,11 @@ async function handleMessages(req, res) {
           apiKeyId: apiKeyData.id,
           signal: abortController.signal,
           projectId: effectiveProjectId,
-          accountId: account.id
+          accountId: account.id,
+          requestMeta: createRequestDetailMeta(req, {
+            requestBody: req.body,
+            stream
+          })
         })
       }
     }
@@ -596,6 +705,7 @@ async function handleMessages(req, res) {
           candidatesTokenCount: 0,
           totalTokenCount: 0
         }
+        let streamBuffer = ''
 
         geminiResponse.on('data', (chunk) => {
           try {
@@ -603,7 +713,18 @@ async function handleMessages(req, res) {
             res.write(chunkStr)
 
             // 尝试从 SSE 流中提取 usage 数据
-            const lines = chunkStr.split('\n')
+            streamBuffer += chunkStr
+
+            // 如果 buffer 过大，进行保护性清理（防止内存泄漏）
+            if (streamBuffer.length > 1024 * 1024) {
+              // 1MB
+              streamBuffer = streamBuffer.slice(-1024 * 64) // 只保留最后 64KB
+            }
+
+            const lines = streamBuffer.split('\n')
+            // 保留最后一行（可能不完整）
+            streamBuffer = lines.pop() || ''
+
             for (const line of lines) {
               if (line.startsWith('data:')) {
                 const data = line.substring(5).trim()
@@ -637,7 +758,14 @@ async function handleMessages(req, res) {
                 0,
                 0,
                 model,
-                accountId
+                accountId,
+                'gemini',
+                null,
+                createRequestDetailMeta(req, {
+                  requestBody: req.body,
+                  stream: true,
+                  statusCode: res.statusCode
+                })
               )
               .then(() => {
                 logger.info(
@@ -655,7 +783,7 @@ async function handleMessages(req, res) {
           if (!res.headersSent) {
             res.status(500).json({
               error: {
-                message: error.message || 'Stream error',
+                message: getSafeMessage(error) || 'Stream error',
                 type: 'api_error'
               }
             })
@@ -699,11 +827,21 @@ async function handleMessages(req, res) {
       }
     }
 
+    // 处理其他上游错误（5xx/401/403）
+    await handleGeminiUpstreamError(
+      errorStatus,
+      accountId,
+      accountType,
+      sessionHash,
+      error.response?.headers,
+      account?.disableAutoProtection
+    )
+
     // 返回错误响应
     const status = errorStatus || 500
     const errorResponse = {
       error: error.error || {
-        message: error.message || 'Internal server error',
+        message: getSafeMessage(error) || 'Internal server error',
         type: 'api_error'
       }
     }
@@ -871,16 +1009,18 @@ function handleModelDetails(req, res) {
  */
 async function handleUsage(req, res) {
   try {
-    const { usage } = req.apiKey
+    const keyData = req.apiKey
+    // 按需查询 usage 数据
+    const usage = await redis.getUsageStats(keyData.id)
 
     res.json({
       object: 'usage',
-      total_tokens: usage.total.tokens,
-      total_requests: usage.total.requests,
-      daily_tokens: usage.daily.tokens,
-      daily_requests: usage.daily.requests,
-      monthly_tokens: usage.monthly.tokens,
-      monthly_requests: usage.monthly.requests
+      total_tokens: usage?.total?.tokens || 0,
+      total_requests: usage?.total?.requests || 0,
+      daily_tokens: usage?.daily?.tokens || 0,
+      daily_requests: usage?.daily?.requests || 0,
+      monthly_tokens: usage?.monthly?.tokens || 0,
+      monthly_requests: usage?.monthly?.requests || 0
     })
   } catch (error) {
     logger.error('Failed to get usage stats:', error)
@@ -899,17 +1039,18 @@ async function handleUsage(req, res) {
 async function handleKeyInfo(req, res) {
   try {
     const keyData = req.apiKey
+    // 按需查询 usage 数据（仅 key-info 端点需要）
+    const usage = await redis.getUsageStats(keyData.id)
+    const tokensUsed = usage?.total?.tokens || 0
 
     res.json({
       id: keyData.id,
       name: keyData.name,
-      permissions: keyData.permissions || 'all',
+      permissions: keyData.permissions,
       token_limit: keyData.tokenLimit,
-      tokens_used: keyData.usage.total.tokens,
+      tokens_used: tokensUsed,
       tokens_remaining:
-        keyData.tokenLimit > 0
-          ? Math.max(0, keyData.tokenLimit - keyData.usage.total.tokens)
-          : null,
+        keyData.tokenLimit > 0 ? Math.max(0, keyData.tokenLimit - tokensUsed) : null,
       rate_limit: {
         window: keyData.rateLimitWindow,
         requests: keyData.rateLimitRequests
@@ -1230,6 +1371,110 @@ async function handleOnboardUser(req, res) {
 }
 
 /**
+ * 处理 retrieveUserQuota 请求
+ * POST /v1internal:retrieveUserQuota
+ *
+ * 功能：查询用户在各个Gemini模型上的配额使用情况
+ * 请求体：{ "project": "项目ID" }
+ * 响应：{ "buckets": [...] }
+ */
+async function handleRetrieveUserQuota(req, res) {
+  try {
+    // 1. 权限检查
+    if (!ensureGeminiPermission(req, res)) {
+      return undefined
+    }
+
+    // 2. 会话哈希
+    const sessionHash = sessionHelper.generateSessionHash(req.body)
+
+    // 3. 账户选择
+    const requestedModel = req.body.model || req.params.modelName || 'gemini-2.5-flash'
+    const schedulerResult = await unifiedGeminiScheduler.selectAccountForApiKey(
+      req.apiKey,
+      sessionHash,
+      requestedModel
+    )
+    const { accountId, accountType } = schedulerResult
+
+    // 4. 账户类型验证 - v1internal 路由只支持 OAuth 账户
+    if (accountType === 'gemini-api') {
+      logger.error(`❌ v1internal routes do not support Gemini API accounts. Account: ${accountId}`)
+      return res.status(400).json({
+        error: {
+          message:
+            'This endpoint only supports Gemini OAuth accounts. Gemini API Key accounts are not compatible with v1internal format.',
+          type: 'invalid_account_type'
+        }
+      })
+    }
+
+    // 5. 获取账户
+    const account = await geminiAccountService.getAccount(accountId)
+    if (!account) {
+      return res.status(404).json({
+        error: {
+          message: 'Gemini account not found',
+          type: 'account_not_found'
+        }
+      })
+    }
+    const { accessToken, refreshToken, projectId } = account
+
+    // 6. 从请求体提取项目字段（注意：字段名是 "project"，不是 "cloudaicompanionProject"）
+    const requestProject = req.body.project
+
+    const version = req.path.includes('v1beta') ? 'v1beta' : 'v1internal'
+    logger.info(`RetrieveUserQuota request (${version})`, {
+      requestedProject: requestProject || null,
+      accountProject: projectId || null,
+      apiKeyId: req.apiKey?.id || 'unknown'
+    })
+
+    // 7. 解析账户的代理配置
+    const proxyConfig = parseProxyConfig(account)
+
+    // 8. 获取OAuth客户端
+    const client = await geminiAccountService.getOauthClient(accessToken, refreshToken, proxyConfig)
+
+    // 9. 智能处理项目ID（与其他 v1internal 接口保持一致）
+    const effectiveProject = projectId || requestProject || null
+
+    logger.info('📋 retrieveUserQuota项目ID处理逻辑', {
+      accountProjectId: projectId,
+      requestProject,
+      effectiveProject,
+      decision: projectId ? '使用账户配置' : requestProject ? '使用请求参数' : '不使用项目ID'
+    })
+
+    // 10. 构建请求体（注入 effectiveProject）
+    const requestBody = { ...req.body }
+    if (effectiveProject) {
+      requestBody.project = effectiveProject
+    }
+
+    // 11. 调用底层服务转发请求
+    const response = await geminiAccountService.forwardToCodeAssist(
+      client,
+      'retrieveUserQuota',
+      requestBody,
+      proxyConfig
+    )
+
+    res.json(response)
+  } catch (error) {
+    const version = req.path.includes('v1beta') ? 'v1beta' : 'v1internal'
+    logger.error(`Error in retrieveUserQuota endpoint (${version})`, {
+      error: error.message
+    })
+    res.status(500).json({
+      error: 'Internal server error',
+      message: error.message
+    })
+  }
+}
+
+/**
  * 处理 countTokens 请求
  */
 async function handleCountTokens(req, res) {
@@ -1345,7 +1590,7 @@ async function handleCountTokens(req, res) {
     logger.error(`Error in countTokens endpoint (${version})`, { error: error.message })
     res.status(500).json({
       error: {
-        message: error.message || 'Internal server error',
+        message: getSafeMessage(error) || 'Internal server error',
         type: 'api_error'
       }
     })
@@ -1357,6 +1602,11 @@ async function handleCountTokens(req, res) {
  * 处理 generateContent 请求（v1internal 格式）
  */
 async function handleGenerateContent(req, res) {
+  let accountId = null
+  let accountType = null
+  let sessionHash = null
+  let account = null
+
   try {
     if (!ensureGeminiPermission(req, res)) {
       return undefined
@@ -1365,7 +1615,7 @@ async function handleGenerateContent(req, res) {
     const { project, user_prompt_id, request: requestData } = req.body
     // 从路径参数或请求体中获取模型名
     const model = req.body.model || req.params.modelName || 'gemini-2.5-flash'
-    const sessionHash = sessionHelper.generateSessionHash(req.body)
+    sessionHash = sessionHelper.generateSessionHash(req.body)
 
     // 处理不同格式的请求
     let actualRequestData = requestData
@@ -1406,7 +1656,7 @@ async function handleGenerateContent(req, res) {
       sessionHash,
       model
     )
-    const { accountId, accountType } = schedulerResult
+    ;({ accountId, accountType } = schedulerResult)
 
     // v1internal 路由只支持 OAuth 账户，不支持 API Key 账户
     if (accountType === 'gemini-api') {
@@ -1420,7 +1670,7 @@ async function handleGenerateContent(req, res) {
       })
     }
 
-    const account = await geminiAccountService.getAccount(accountId)
+    account = await geminiAccountService.getAccount(accountId)
     if (!account) {
       logger.error(`❌ Gemini account not found: ${accountId}`)
       return res.status(404).json({
@@ -1524,14 +1774,21 @@ async function handleGenerateContent(req, res) {
     if (response?.response?.usageMetadata) {
       try {
         const usage = response.response.usageMetadata
-        await apiKeyService.recordUsage(
+        const geminiNonStreamCosts = await apiKeyService.recordUsage(
           req.apiKey.id,
           usage.promptTokenCount || 0,
           usage.candidatesTokenCount || 0,
           0,
           0,
           model,
-          account.id
+          account.id,
+          'gemini',
+          null,
+          createRequestDetailMeta(req, {
+            requestBody: req.body,
+            stream: false,
+            statusCode: res.statusCode || 200
+          })
         )
         logger.info(
           `📊 Recorded Gemini usage - Input: ${usage.promptTokenCount}, Output: ${usage.candidatesTokenCount}, Total: ${usage.totalTokenCount}`
@@ -1546,7 +1803,8 @@ async function handleGenerateContent(req, res) {
             cacheReadTokens: 0
           },
           model,
-          'gemini-non-stream'
+          'gemini-non-stream',
+          geminiNonStreamCosts
         )
       } catch (error) {
         logger.error('Failed to record Gemini usage:', error)
@@ -1565,9 +1823,17 @@ async function handleGenerateContent(req, res) {
       requestMethod: error.config?.method,
       stack: error.stack
     })
+    await handleGeminiUpstreamError(
+      error.response?.status,
+      accountId,
+      accountType,
+      sessionHash,
+      error.response?.headers,
+      account?.disableAutoProtection
+    )
     res.status(500).json({
       error: {
-        message: error.message || 'Internal server error',
+        message: getSafeMessage(error) || 'Internal server error',
         type: 'api_error'
       }
     })
@@ -1580,6 +1846,10 @@ async function handleGenerateContent(req, res) {
  */
 async function handleStreamGenerateContent(req, res) {
   let abortController = null
+  let accountId = null
+  let accountType = null
+  let sessionHash = null
+  let account = null
 
   try {
     if (!ensureGeminiPermission(req, res)) {
@@ -1589,7 +1859,7 @@ async function handleStreamGenerateContent(req, res) {
     const { project, user_prompt_id, request: requestData } = req.body
     // 从路径参数或请求体中获取模型名
     const model = req.body.model || req.params.modelName || 'gemini-2.5-flash'
-    const sessionHash = sessionHelper.generateSessionHash(req.body)
+    sessionHash = sessionHelper.generateSessionHash(req.body)
 
     // 处理不同格式的请求
     let actualRequestData = requestData
@@ -1630,7 +1900,7 @@ async function handleStreamGenerateContent(req, res) {
       sessionHash,
       model
     )
-    const { accountId, accountType } = schedulerResult
+    ;({ accountId, accountType } = schedulerResult)
 
     // v1internal 路由只支持 OAuth 账户，不支持 API Key 账户
     if (accountType === 'gemini-api') {
@@ -1644,7 +1914,7 @@ async function handleStreamGenerateContent(req, res) {
       })
     }
 
-    const account = await geminiAccountService.getAccount(accountId)
+    account = await geminiAccountService.getAccount(accountId)
     if (!account) {
       logger.error(`❌ Gemini account not found: ${accountId}`)
       return res.status(404).json({
@@ -1763,7 +2033,7 @@ async function handleStreamGenerateContent(req, res) {
     res.setHeader('X-Accel-Buffering', 'no')
 
     // 处理流式响应并捕获usage数据
-    let streamBuffer = ''
+    let streamBuffer = '' // 移动到 data 事件处理器外部，保持状态
     let totalUsage = {
       promptTokenCount: 0,
       candidatesTokenCount: 0,
@@ -1795,37 +2065,53 @@ async function handleStreamGenerateContent(req, res) {
           res.write(chunk)
         }
 
-        // 异步提取 usage 数据
-        setImmediate(() => {
-          try {
-            const chunkStr = chunk.toString()
-            if (!chunkStr.trim() || !chunkStr.includes('usageMetadata')) {
-              return
-            }
+        // 提取 usage 数据
+        try {
+          const chunkStr = chunk.toString()
+          streamBuffer += chunkStr
 
-            streamBuffer += chunkStr
-            const lines = streamBuffer.split('\n')
-            streamBuffer = lines.pop() || ''
-
-            for (const line of lines) {
-              if (!line.trim() || !line.includes('usageMetadata')) {
-                continue
-              }
-
-              try {
-                const parsed = parseSSELine(line)
-                if (parsed.type === 'data' && parsed.data.response?.usageMetadata) {
-                  totalUsage = parsed.data.response.usageMetadata
-                  logger.debug('📊 Captured Gemini usage data:', totalUsage)
-                }
-              } catch (parseError) {
-                logger.warn('⚠️ Failed to parse usage line:', parseError.message)
-              }
-            }
-          } catch (error) {
-            logger.warn('⚠️ Error extracting usage data:', error.message)
+          // 如果 buffer 过大，进行保护性清理（防止内存泄漏）
+          if (streamBuffer.length > 1024 * 1024) {
+            // 1MB
+            streamBuffer = streamBuffer.slice(-1024 * 64) // 只保留最后 64KB
           }
-        })
+
+          const lines = streamBuffer.split('\n')
+          // 保留最后一行（可能不完整）
+          streamBuffer = lines.pop() || ''
+
+          for (const line of lines) {
+            // 只处理可能包含数据的行
+            if (!line.trim() || !line.startsWith('data:')) {
+              continue
+            }
+
+            try {
+              // ��试解析 SSE 行
+              const parsed = parseSSELine(line)
+
+              // 检查各种可能的 usage 位置
+              let extractedUsage = null
+
+              if (parsed.type === 'data') {
+                if (parsed.data.response?.usageMetadata) {
+                  extractedUsage = parsed.data.response.usageMetadata
+                } else if (parsed.data.usageMetadata) {
+                  extractedUsage = parsed.data.usageMetadata
+                }
+              }
+
+              if (extractedUsage) {
+                totalUsage = extractedUsage
+                logger.debug('📊 Captured Gemini usage data:', totalUsage)
+              }
+            } catch (parseError) {
+              // 解析失败忽略，可能是非 JSON 数据
+            }
+          }
+        } catch (error) {
+          logger.warn('⚠️ Error extracting usage data:', error.message)
+        }
       } catch (error) {
         logger.error('Error processing stream chunk:', error)
       }
@@ -1843,28 +2129,37 @@ async function handleStreamGenerateContent(req, res) {
 
       // 异步记录使用统计
       if (!usageReported && totalUsage.totalTokenCount > 0) {
-        Promise.all([
-          apiKeyService.recordUsage(
+        apiKeyService
+          .recordUsage(
             req.apiKey.id,
             totalUsage.promptTokenCount || 0,
             totalUsage.candidatesTokenCount || 0,
             0,
             0,
             model,
-            account.id
-          ),
-          applyRateLimitTracking(
-            req,
-            {
-              inputTokens: totalUsage.promptTokenCount || 0,
-              outputTokens: totalUsage.candidatesTokenCount || 0,
-              cacheCreateTokens: 0,
-              cacheReadTokens: 0
-            },
-            model,
-            'gemini-stream'
+            account.id,
+            'gemini',
+            null,
+            createRequestDetailMeta(req, {
+              requestBody: req.body,
+              stream: true,
+              statusCode: res.statusCode
+            })
           )
-        ])
+          .then((costs) =>
+            applyRateLimitTracking(
+              req,
+              {
+                inputTokens: totalUsage.promptTokenCount || 0,
+                outputTokens: totalUsage.candidatesTokenCount || 0,
+                cacheCreateTokens: 0,
+                cacheReadTokens: 0
+              },
+              model,
+              'gemini-stream',
+              costs
+            )
+          )
           .then(() => {
             logger.info(
               `📊 Recorded Gemini stream usage - Input: ${totalUsage.promptTokenCount}, Output: ${totalUsage.candidatesTokenCount}, Total: ${totalUsage.totalTokenCount}`
@@ -1888,7 +2183,7 @@ async function handleStreamGenerateContent(req, res) {
       if (!res.headersSent) {
         res.status(500).json({
           error: {
-            message: error.message || 'Stream error',
+            message: getSafeMessage(error) || 'Stream error',
             type: 'api_error'
           }
         })
@@ -1898,7 +2193,7 @@ async function handleStreamGenerateContent(req, res) {
             res.write(
               `data: ${JSON.stringify({
                 error: {
-                  message: error.message || 'Stream error',
+                  message: getSafeMessage(error) || 'Stream error',
                   type: 'stream_error',
                   code: error.code
                 }
@@ -1923,11 +2218,19 @@ async function handleStreamGenerateContent(req, res) {
       requestMethod: error.config?.method,
       stack: error.stack
     })
+    await handleGeminiUpstreamError(
+      error.response?.status,
+      accountId,
+      accountType,
+      sessionHash,
+      error.response?.headers,
+      account?.disableAutoProtection
+    )
 
     if (!res.headersSent) {
       res.status(500).json({
         error: {
-          message: error.message || 'Internal server error',
+          message: getSafeMessage(error) || 'Internal server error',
           type: 'api_error'
         }
       })
@@ -2041,7 +2344,7 @@ async function handleStandardGenerateContent(req, res) {
       }
 
       ;({ accountId } = schedulerResult)
-      const accountType = schedulerResult.accountType
+      const { accountType } = schedulerResult
       isApiAccount = accountType === 'gemini-api'
       const actualAccountId = accountId
 
@@ -2058,13 +2361,18 @@ async function handleStandardGenerateContent(req, res) {
             throw notFoundError
           }
 
-          actualRequestData.contents = sanitizeFunctionResponsesForApiKey(actualRequestData.contents)
+          actualRequestData.contents = sanitizeFunctionResponsesForApiKey(
+            actualRequestData.contents
+          )
 
-          logger.info(`Standard Gemini API generateContent request (${version}) - API Key Account`, {
-            model,
-            accountId: actualAccountId,
-            apiKeyId: req.apiKey?.id || 'unknown'
-          })
+          logger.info(
+            `Standard Gemini API generateContent request (${version}) - API Key Account`,
+            {
+              model,
+              accountId: actualAccountId,
+              apiKeyId: req.apiKey?.id || 'unknown'
+            }
+          )
         } else {
           account = await geminiAccountService.getAccount(actualAccountId)
           if (!account) {
@@ -2087,7 +2395,12 @@ async function handleStandardGenerateContent(req, res) {
         const proxyConfig = parseProxyConfig(account)
 
         if (isApiAccount) {
-          const apiUrl = buildGeminiApiUrl(account.baseUrl, model, 'generateContent', account.apiKey)
+          const apiUrl = buildGeminiApiUrl(
+            account.baseUrl,
+            model,
+            'generateContent',
+            account.apiKey
+          )
 
           const axiosConfig = {
             method: 'POST',
@@ -2125,7 +2438,11 @@ async function handleStandardGenerateContent(req, res) {
           } else if (!effectiveProjectId) {
             try {
               logger.info('No projectId available, attempting to fetch from loadCodeAssist...')
-              const loadResponse = await geminiAccountService.loadCodeAssist(client, null, proxyConfig)
+              const loadResponse = await geminiAccountService.loadCodeAssist(
+                client,
+                null,
+                proxyConfig
+              )
 
               if (loadResponse.cloudaicompanionProject) {
                 effectiveProjectId = loadResponse.cloudaicompanionProject
@@ -2217,7 +2534,10 @@ async function handleStandardGenerateContent(req, res) {
           0,
           0,
           model,
-          accountId
+          accountId,
+          isApiAccount ? 'gemini-api' : 'gemini',
+          null,
+          createRequestDetailMeta(req, { statusCode: res.statusCode })
         )
         logger.info(
           `📊 Recorded Gemini usage - Input: ${usage.promptTokenCount}, Output: ${usage.candidatesTokenCount}, Total: ${usage.totalTokenCount}`
@@ -2239,11 +2559,10 @@ async function handleStandardGenerateContent(req, res) {
 
     const statusCode = getErrorStatus(error) || 500
     return res.status(statusCode).json({
-      error:
-        error.error || {
-          message: error.message || 'Internal server error',
-          type: 'api_error'
-        }
+      error: error.error || {
+        message: error.message || 'Internal server error',
+        type: 'api_error'
+      }
     })
   }
 }
@@ -2353,7 +2672,7 @@ async function handleStandardStreamGenerateContent(req, res) {
       }
 
       ;({ accountId } = schedulerResult)
-      const accountType = schedulerResult.accountType
+      const { accountType } = schedulerResult
       isApiAccount = accountType === 'gemini-api'
       const actualAccountId = accountId
 
@@ -2370,7 +2689,9 @@ async function handleStandardStreamGenerateContent(req, res) {
             throw notFoundError
           }
 
-          actualRequestData.contents = sanitizeFunctionResponsesForApiKey(actualRequestData.contents)
+          actualRequestData.contents = sanitizeFunctionResponsesForApiKey(
+            actualRequestData.contents
+          )
 
           logger.info(
             `Standard Gemini API streamGenerateContent request (${version}) - API Key Account`,
@@ -2456,7 +2777,11 @@ async function handleStandardStreamGenerateContent(req, res) {
           } else if (!effectiveProjectId) {
             try {
               logger.info('No projectId available, attempting to fetch from loadCodeAssist...')
-              const loadResponse = await geminiAccountService.loadCodeAssist(client, null, proxyConfig)
+              const loadResponse = await geminiAccountService.loadCodeAssist(
+                client,
+                null,
+                proxyConfig
+              )
 
               if (loadResponse.cloudaicompanionProject) {
                 effectiveProjectId = loadResponse.cloudaicompanionProject
@@ -2676,7 +3001,10 @@ async function handleStandardStreamGenerateContent(req, res) {
             0,
             0,
             model,
-            accountId
+            accountId,
+            isApiAccount ? 'gemini-api' : 'gemini',
+            null,
+            createRequestDetailMeta(req, { statusCode: res.statusCode })
           )
           .then(() => {
             logger.info(
@@ -2775,6 +3103,7 @@ async function handleStandardStreamGenerateContent(req, res) {
 
 module.exports = {
   // 工具函数
+  buildGeminiApiUrl,
   generateSessionHash,
   checkPermissions,
   ensureGeminiPermission,
@@ -2798,6 +3127,7 @@ module.exports = {
   handleSimpleEndpoint,
   handleLoadCodeAssist,
   handleOnboardUser,
+  handleRetrieveUserQuota,
   handleCountTokens,
   handleGenerateContent,
   handleStreamGenerateContent,

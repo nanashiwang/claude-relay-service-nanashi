@@ -18,6 +18,8 @@ jest.mock('../src/utils/logger', () => ({
   error: jest.fn(),
   info: jest.fn(),
   database: jest.fn(),
+  debug: jest.fn(),
+  success: jest.fn(),
   security: jest.fn()
 }))
 
@@ -26,10 +28,10 @@ jest.mock(
   () => ({
     system: { timezoneOffset: 8 },
     redis: {
-      host: 'localhost',
-      port: 6379,
+      host: process.env.REDIS_TEST_HOST || '127.0.0.1',
+      port: Number(process.env.REDIS_TEST_PORT) || 6379,
       password: null,
-      db: 0,
+      db: Number(process.env.REDIS_TEST_DB || 15),
       retryDelayOnFailover: 100,
       maxRetriesPerRequest: 1,
       lazyConnect: true,
@@ -522,29 +524,15 @@ describe('ConcurrencyQueue Integration Tests', () => {
   describe('Part 3: Real Redis Integration Tests', () => {
     const skipRealRedis = !process.env.REDIS_TEST
 
-    // 辅助函数：检查 Redis 连接
-    async function checkRedisConnection() {
-      try {
-        const client = redis.getClient()
-        if (!client) {
-          return false
-        }
-        await client.ping()
-        return true
-      } catch {
-        return false
-      }
-    }
-
     beforeAll(async () => {
-      if (skipRealRedis) {
-        console.log('⏭️  Skipping real Redis tests (set REDIS_TEST=1 to enable)')
-        return
+      if (!skipRealRedis) {
+        await redis.connect()
       }
+    })
 
-      const connected = await checkRedisConnection()
-      if (!connected) {
-        console.log('⚠️  Redis not connected, skipping real Redis tests')
+    afterAll(async () => {
+      if (!skipRealRedis) {
+        await redis.disconnect()
       }
     })
 
@@ -561,7 +549,7 @@ describe('ConcurrencyQueue Integration Tests', () => {
         }
 
         // 清理测试键
-        const testKeys = await client.keys('concurrency:queue:test-*')
+        const testKeys = await redis.scanKeys('concurrency:queue:*test-redis-*')
         if (testKeys.length > 0) {
           await client.del(...testKeys)
         }

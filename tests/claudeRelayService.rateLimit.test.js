@@ -245,6 +245,8 @@ describe('ClaudeRelayService transient 429 handling', () => {
     service._makeClaudeRequest = jest.fn(async () => ({
       statusCode: 429,
       headers: {
+        'anthropic-ratelimit-unified-7d-status': 'rejected',
+        'anthropic-ratelimit-unified-7d-reset': '1800000000',
         'anthropic-ratelimit-unified-reset': '1800000000'
       },
       body: JSON.stringify({ error: { message: 'rate limited' } })
@@ -278,6 +280,8 @@ describe('ClaudeRelayService transient 429 handling', () => {
     service._makeClaudeRequest = jest.fn(async () => ({
       statusCode: 429,
       headers: {
+        'anthropic-ratelimit-unified-7d-status': 'rejected',
+        'anthropic-ratelimit-unified-7d-reset': '1800000000',
         'anthropic-ratelimit-unified-reset': '1800000000'
       },
       body: JSON.stringify({ error: { message: 'rate limited' } })
@@ -311,6 +315,8 @@ describe('ClaudeRelayService transient 429 handling', () => {
     service._makeClaudeRequest = jest.fn(async () => ({
       statusCode: 429,
       headers: {
+        'anthropic-ratelimit-unified-7d-status': 'rejected',
+        'anthropic-ratelimit-unified-7d-reset': '1800000000',
         'anthropic-ratelimit-unified-reset': '1800000000'
       },
       body: JSON.stringify({ error: { message: 'rate limited' } })
