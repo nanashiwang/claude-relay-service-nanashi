@@ -76,22 +76,36 @@ function sanitizeHeaderToken(value, fallback) {
   return /^[A-Za-z0-9_.-]{1,64}$/.test(normalized) ? normalized : fallback
 }
 
-function resolveCodexUserAgent(incomingUserAgent) {
-  const normalized = typeof incomingUserAgent === 'string' ? incomingUserAgent.trim() : ''
-  if (/^(codex_vscode|codex_cli_rs)\//i.test(normalized)) {
-    return normalized
+function getCodexUserAgentVersion(userAgent) {
+  if (typeof userAgent !== 'string' || /[^\x20-\x7e]/.test(userAgent)) {
+    return null
   }
-
-  return DEFAULT_CODEX_USER_AGENT
+  const match = /^(?:Codex Desktop|codex_vscode|codex_cli_rs|codex_exec)\/([^ ]+)(?: |$)/i.exec(
+    userAgent.trim()
+  )
+  return match && parseVersionParts(match[1]) ? match[1] : null
 }
 
 function buildChatGPTCodexClientHeaders(incomingHeaders = {}, requestedModel = null) {
   const incoming = incomingHeaders && typeof incomingHeaders === 'object' ? incomingHeaders : {}
+  const userAgent = incoming['user-agent']
+  const clientVersion = getCodexUserAgentVersion(userAgent)
+  if (clientVersion) {
+    const headers = {
+      version: parseVersionParts(incoming.version) ? incoming.version.trim() : clientVersion,
+      'user-agent': userAgent.trim()
+    }
+    const originator = sanitizeHeaderToken(incoming.originator, null)
+    if (originator || incoming.originator === 'Codex Desktop') {
+      headers.originator = originator || incoming.originator
+    }
+    return headers
+  }
 
   return {
     version: resolveCodexClientVersion(incoming.version, requestedModel),
     originator: sanitizeHeaderToken(incoming.originator, DEFAULT_CODEX_ORIGINATOR),
-    'user-agent': resolveCodexUserAgent(incoming['user-agent'])
+    'user-agent': DEFAULT_CODEX_USER_AGENT
   }
 }
 
@@ -101,6 +115,7 @@ module.exports = {
   DEFAULT_CODEX_USER_AGENT,
   CHATGPT_CODEX_MODEL_ALIASES,
   normalizeChatGPTCodexModel,
+  getCodexUserAgentVersion,
   resolveCodexClientVersion,
   buildChatGPTCodexClientHeaders
 }

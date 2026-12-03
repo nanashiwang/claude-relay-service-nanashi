@@ -1218,7 +1218,7 @@ const handleResponses = async (req, res) => {
 
     // 判断是否为 Codex CLI 的请求（基于 User-Agent）
     const userAgent = req.headers['user-agent'] || ''
-    const isCodexCLI = isCodexClientUserAgent(userAgent)
+    const isCodexClient = isCodexClientUserAgent(userAgent)
     // codex-auto-review 等语义模型即便不带 Codex UA 也必须按 Codex 透传，不能改写 instructions/text/model
     const shouldPassThroughCodex = shouldPassThroughCodexRequest(req, requestedModel)
     const shouldApplyCodexAdaptation = shouldUseOpenAIResponsesToggles
@@ -1254,8 +1254,8 @@ const handleResponses = async (req, res) => {
       logger.info('📦 Standard Responses request is passing through without Codex adaptation')
     } else if (isChatCompletionsCompat) {
       logger.info('✅ Chat Completions compatibility mode enabled for OpenAI relay')
-    } else if (isCodexCLI) {
-      logger.info('✅ Codex CLI request detected, forwarding as-is')
+    } else if (isCodexClient) {
+      logger.info('✅ Codex client request detected, forwarding as-is')
     } else {
       logger.info(
         `✅ Codex passthrough request detected, forwarding as-is for model: ${requestedModel || 'unknown'}`

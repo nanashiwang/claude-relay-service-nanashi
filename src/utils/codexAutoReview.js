@@ -1,3 +1,5 @@
+const { getCodexUserAgentVersion } = require('./openaiCodexRequest')
+
 const CODEX_AUTO_REVIEW_MODEL = 'codex-auto-review'
 const CODEX_AUTO_REVIEW_ROUTING_MODEL = 'gpt-5.3-codex'
 
@@ -42,8 +44,7 @@ function isModelSupportedForCodexAutoReview(supportedModels, requestedModel) {
 }
 
 function isCodexClientUserAgent(userAgent) {
-  const ua = typeof userAgent === 'string' ? userAgent : ''
-  return /^(codex_vscode|codex_cli_rs)\/[\d.]+/i.test(ua)
+  return getCodexUserAgentVersion(userAgent) !== null
 }
 
 function shouldPassThroughCodexRequest(req, requestedModel) {

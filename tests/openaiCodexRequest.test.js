@@ -6,6 +6,10 @@ const {
   resolveCodexClientVersion,
   buildChatGPTCodexClientHeaders
 } = require('../src/utils/openaiCodexRequest')
+const { shouldPassThroughCodexRequest } = require('../src/utils/codexAutoReview')
+
+const desktopUserAgent =
+  'Codex Desktop/0.166.0-alpha.5.1 (Windows 10.0.19045; x86_64) unknown (Codex Desktop; 26.1027.51404)'
 
 describe('openaiCodexRequest helpers', () => {
   describe('normalizeChatGPTCodexModel', () => {
@@ -41,6 +45,48 @@ describe('openaiCodexRequest helpers', () => {
   })
 
   describe('buildChatGPTCodexClientHeaders', () => {
+    it.each(['gpt-6.1-sol', 'gpt-6-sol'])('preserves Desktop requests for %s', (model) => {
+      const headers = { 'user-agent': desktopUserAgent, originator: 'Codex Desktop' }
+      expect(shouldPassThroughCodexRequest({ headers }, model)).toBe(true)
+      expect(buildChatGPTCodexClientHeaders(headers, model)).toEqual({
+        ...headers,
+        version: '0.166.0-alpha.5.1'
+      })
+    })
+
+    it('prefers an explicit valid version and falls back to the Desktop version if invalid', () => {
+      const headers = { 'user-agent': desktopUserAgent }
+      expect(buildChatGPTCodexClientHeaders({ ...headers, version: '0.165.0' }).version).toBe(
+        '0.165.0'
+      )
+      expect(buildChatGPTCodexClientHeaders({ ...headers, version: 'unknown' })).toEqual({
+        ...headers,
+        version: '0.166.0-alpha.5.1'
+      })
+    })
+
+    it.each(['codex_exec', 'codex_cli_rs', 'codex_vscode'])(
+      'preserves the reported version of %s when the version header is missing',
+      (client) => {
+        const headers = { 'user-agent': `${client}/0.118.0` }
+        expect(shouldPassThroughCodexRequest({ headers }, 'gpt-5.6-sol')).toBe(true)
+        expect(buildChatGPTCodexClientHeaders(headers, 'gpt-5.6-sol')).toEqual({
+          ...headers,
+          version: '0.118.0'
+        })
+      }
+    )
+
+    it.each([
+      'Codex Desktop/no-version',
+      'Other/1.0 Codex Desktop/2.0',
+      'Codex Desktop/1.2\r\nX: y'
+    ])('does not select the native Codex path for a malformed identity', (userAgent) => {
+      expect(
+        shouldPassThroughCodexRequest({ headers: { 'user-agent': userAgent } }, 'gpt-6-sol')
+      ).toBe(false)
+    })
+
     it('adds Codex client identity headers by default', () => {
       expect(buildChatGPTCodexClientHeaders({}, 'gpt-5.6-luna')).toEqual({
         version: DEFAULT_CODEX_CLIENT_VERSION,
