@@ -80,9 +80,10 @@ function getCodexUserAgentVersion(userAgent) {
   if (typeof userAgent !== 'string' || /[^\x20-\x7e]/.test(userAgent)) {
     return null
   }
-  const match = /^(?:Codex Desktop|codex_vscode|codex_cli_rs|codex_exec)\/([^ ]+)(?: |$)/i.exec(
-    userAgent.trim()
-  )
+  const match =
+    /^(?:Codex Desktop|codex_vscode|codex_cli_rs|codex_exec|codex-tui)\/([^ ]+)(?: |$)/i.exec(
+      userAgent.trim()
+    )
   return match && parseVersionParts(match[1]) ? match[1] : null
 }
 

@@ -45,6 +45,17 @@ describe('openaiCodexRequest helpers', () => {
   })
 
   describe('buildChatGPTCodexClientHeaders', () => {
+    it('routes Codex TUI natively and forwards the version from its User-Agent', () => {
+      const userAgent =
+        'codex-tui/0.173.0 (Mac OS 26.5.2; arm64) iTerm.app/3.6.11 (codex-tui; 0.173.0)'
+      const headers = { 'user-agent': userAgent, originator: 'codex-tui' }
+      expect(shouldPassThroughCodexRequest({ headers }, 'gpt-6.2-astra')).toBe(true)
+      expect(buildChatGPTCodexClientHeaders(headers, 'gpt-6.2-astra')).toEqual({
+        ...headers,
+        version: '0.173.0'
+      })
+    })
+
     it.each(['gpt-6.1-sol', 'gpt-6-sol'])('preserves Desktop requests for %s', (model) => {
       const headers = { 'user-agent': desktopUserAgent, originator: 'Codex Desktop' }
       expect(shouldPassThroughCodexRequest({ headers }, model)).toBe(true)
@@ -79,6 +90,7 @@ describe('openaiCodexRequest helpers', () => {
 
     it.each([
       'Codex Desktop/no-version',
+      'codex-tui/unknown',
       'Other/1.0 Codex Desktop/2.0',
       'Codex Desktop/1.2\r\nX: y'
     ])('does not select the native Codex path for a malformed identity', (userAgent) => {
